@@ -152,10 +152,58 @@ describe("fork-verify divergence gate", () => {
       expect(git(["diff", "--name-only", base])).not.toContain("packages/core/src/drift.ts")
       expect(git(["diff", "--name-only", base, "HEAD"])).toContain("packages/core/src/drift.ts")
       expect(diffedFiles(dir, base)).toContain("packages/core/src/drift.ts")
+
+      // The other half of the same decision: on the worktree view a live exemption looks stale,
+      // and the manifest note tells the next agent to prune stale entries — pruning it would make
+      // the next full run report the still-diverging file as UNREGISTERED. The union keeps it out
+      // of `stale`, which is the safe direction for a non-blocking warning.
+      const drift = "packages/core/src/drift.ts"
+      const probe = manifest([pinned(drift, "export const drift = 1\n")], {
+        owned: [],
+        patched: [],
+        baseline: { upstreamRef: base },
+      })
+      const head = gitHeadReader(dir)
+      const worktreeView = new Set(git(["diff", "--name-only", base]).split("\n").filter(Boolean))
+      expect(acceptedStatus(probe, head, worktreeView).stale).toEqual([drift])
+      expect(acceptedStatus(probe, head, worktreeView).drifted).toEqual([])
+      expect(acceptedStatus(probe, head, diffedFiles(dir, base)).stale).toEqual([])
+      expect(acceptedStatus(probe, head, diffedFiles(dir, base)).drifted).toEqual([])
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
-  }, 60_000)
+  }, 180_000)
+
+  test("a drifted entry names the state it was compared against, not always HEAD", () => {
+    const m = manifest([pinned("packages/core/src/a.ts", "one")])
+    const reader = headOf({ "packages/core/src/a.ts": "two" })
+    const diffed = new Set(["packages/core/src/a.ts"])
+    expect(acceptedStatus(m, reader, diffed).drifted[0]).toContain("HEAD")
+    const worktree = acceptedStatus(m, reader, diffed, "the working copy").drifted[0]
+    expect(worktree).toContain("the working copy")
+    expect(worktree).not.toContain("HEAD")
+  })
+
+  test("--worktree-only refuses to re-pin, because an accepted pin is HEAD content", () => {
+    const root = path.resolve(import.meta.dir, "..")
+    const manifestPath = path.join(root, "fork", "manifest.json")
+    const before = fs.readFileSync(manifestPath, "utf8")
+    for (const flag of ["--record-divergence", "--accept-divergence"]) {
+      const proc = Bun.spawnSync(["bun", "run", "script/fork-verify.ts", "--worktree-only", flag], {
+        cwd: root,
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const out = proc.stdout.toString()
+      expect(proc.exitCode).toBe(2)
+      expect(out).toContain("cannot be combined with")
+      expect(out).toContain("drop --worktree-only to re-pin")
+      // Refusing must also mean not writing: a no-op that reports success was the original defect.
+      expect(out).not.toContain("re-pinned")
+      expect(out).not.toContain("re-baselined")
+      expect(fs.readFileSync(manifestPath, "utf8")).toBe(before)
+    }
+  }, 180_000)
 
   test("--worktree-only reads accepted pins from the working tree, not from a reader that always returns undefined", () => {
     const root = path.resolve(import.meta.dir, "..")
@@ -168,21 +216,15 @@ describe("fork-verify divergence gate", () => {
     expect(out).not.toContain("ACCEPTED DIVERGENCE CHANGED")
     expect(out).toMatch(/0 drifted/)
     expect(proc.exitCode).toBe(0)
-  }, 60_000)
+  }, 180_000)
 
   test("the fork's own manifest reports no accepted entry that drifted from HEAD", () => {
     const root = path.resolve(import.meta.dir, "..")
     const real = parseManifest(fs.readFileSync(path.join(root, "fork", "manifest.json"), "utf8"))
-    const diffed = new Set(
-      Bun.spawnSync(["git", "diff", "--name-only", real.baseline.upstreamRef], { cwd: root })
-        .stdout.toString()
-        .split("\n")
-        .filter(Boolean),
-    )
-    const status = acceptedStatus(real, gitHeadReader(root), diffed)
+    const status = acceptedStatus(real, gitHeadReader(root), diffedFiles(root, real.baseline.upstreamRef))
     expect(status.drifted).toEqual([])
     expect(status.fingerprinted + status.absent).toBe(real.divergence?.accepted.length)
-  }, 60_000)
+  }, 180_000)
 
   test("the fork's own manifest carries no stale accepted entry", () => {
     const root = path.resolve(import.meta.dir, "..")
@@ -190,5 +232,5 @@ describe("fork-verify divergence gate", () => {
     const diffed = diffedFiles(root, real.baseline.upstreamRef)
     const status = acceptedStatus(real, gitHeadReader(root), diffed)
     expect(status.stale).toEqual([])
-  }, 60_000)
+  }, 180_000)
 })

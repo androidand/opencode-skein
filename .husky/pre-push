@@ -25,4 +25,9 @@ bun typecheck
 # could never run, and the MCP exports, which surfaced only as type errors in
 # unrelated files. fork:verify already detects all three classes and exits 1;
 # it just never ran on its own.
+#
+# And the gate's own tests run here too: neither CI nor `bun turbo test` covers
+# script/, so without this the tests that keep fork:verify honest only run when
+# someone remembers to run them.
+bun test ./script/fork-verify.test.ts
 bun run fork:verify
