@@ -134,6 +134,47 @@ review by `ses_de3feb839ffeq9iywh17XZt0n6`; each was reproduced here before bein
     `… | tail` reports the tail's status, and `bun run` prints its own `exited with code N` line that reads like
     the harness's status rather than the gate's.
 
+- [x] 9. The guard belongs in the hook, not only in the one file that got bitten.
+    `gitEnv()` fixes `script/fork-verify.ts`. The leak is wider than that file, and the hook is where git
+    creates the leak, so `.husky/pre-push` now unsets the exported set before it runs anything. Verified two
+    ways, neither of them against the shared checkout.
+    **Mechanism, on a scratch repository** (`$S/ambient` is the victim, commands run from `$S/work`):
+    ```
+    GIT_DIR=$S/ambient/.git  git config user.email gate@test      → ambient user becomes gate@test
+    same, after the hook's unset                                    → "not in a git directory", ambient unchanged
+    GIT_DIR=$S/ambient/.git  git init -q --bare $S/rem             → ambient unchanged (path beats GIT_DIR)
+    ```
+    So the two operations that matter are the ones that take no path: bare `git init` and `git config`.
+    That is the whole incident in one line — `git config` honours `GIT_DIR` over the working directory, and
+    `git init <path>` honours the path.
+    **Which suites are exposed**, run by the reviewer against a throwaway bare repo (`GIT_DIR=/tmp/gp bun test
+    <file>`, then diff `/tmp/gp/config`) — the method matters: pointing them at the real `.git` is exactly the
+    damage being measured:
+    | suite | result | exported config |
+    |---|---|---|
+    | `test/policy/push-run.test.ts` | 8 pass | unchanged |
+    | `test/policy/publish-policy.test.ts` | 53 pass | unchanged |
+    | `test/policy/merge-run.test.ts` | 31 fail | **changed** |
+    | `test/util/git-branch-repo.test.ts` | 3 fail | **changed** |
+    | `test/loop/branch-read.test.ts` | 3 fail | **changed** |
+    | `script/fork-verify.test.ts` (this change) | 18 pass | unchanged |
+    The three leakers append `[user] email = t@example.com, name = t` to whatever repository the leak points
+    at, and they fail anyway — but the write lands before the failure. That is quieter and worse than
+    `core.bare = true`: it silently re-authors every later commit from every session on that repository.
+    `Process.spawn` (`packages/opencode/src/util/process.ts:61`) passes `env: undefined` when no `env` option
+    is given, so every one of those suites inherits the ambient environment; they are not sanitised, they just
+    mostly take a path argument.
+    **End-to-end proof of the hook guard**, run in this worktree with the worst-case leak pointed at the main
+    checkout:
+    ```
+    GIT_DIR=$(git -C …/opencode-skein rev-parse --absolute-git-dir) \
+      GIT_WORK_TREE=…/opencode-skein sh .husky/pre-push            → exit 0, 18 tests 0 fail,
+                                                                     fork:verify 0 unregistered / 0 drifted / 0 stale
+    main checkout after:  core.bare = false,  no [user] section
+    ```
+    `sh -n .husky/pre-push` passes, and the comment above the `unset` says why it is there, because an
+    unexplained `unset` is the kind of line a tidy-up deletes.
+
 ## Incident worth recording
 
 During a red-proof run for task 4 I ran `git checkout -- script/fork-verify.test.ts` in this worktree to
@@ -157,3 +198,12 @@ in. Lesson: restore from a `/tmp` copy, not from HEAD, when the thing being brok
 - The hook now runs these tests on every push, but nothing runs them when a push is made with `--no-verify`.
   Not fixable from inside the hook; CI would be the place, and CI does not cover `script/`.
 - `stale` stays a warning in `acceptedStatus`, and the 92 pinned entries remain pinned rather than classified.
+- The three suites that leak under an exported `GIT_DIR` (`test/policy/merge-run.test.ts`,
+  `test/util/git-branch-repo.test.ts`, `test/loop/branch-read.test.ts`) are **not fixed here**. The hook's
+  `unset` covers them when they run inside the hook; a run from any other git-spawned context — a
+  `rebase --exec`, a formatter, a plain `bun test` under a hook — still reaches the developer's `.git/config`
+  through `Process.spawn`'s inherited environment. Fixing that means either sanitising in
+  `packages/opencode/src/util/process.ts` or per-suite, and it is a separate change touching suites this one
+  has no business editing.
+- Nothing asserts that the hook's `unset` list stays complete. It is checked by running the hook under a leak
+  (task 9), not by a unit test, because the assertion is about a shell file no test imports.

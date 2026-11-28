@@ -48,3 +48,26 @@ that nobody is obliged to run is a gate that regresses silently.
 - **THEN** `acceptedStatus` with the worktree-only view of `diffed` reports that file as `stale`
 - **AND** `acceptedStatus` with `diffedFiles` reports `stale: []`
 - **AND** neither view reports it as `drifted`
+
+### Requirement: A git command aimed at another repository owns its environment
+
+A test or gate that spawns git against a throwaway repository MUST NOT inherit `GIT_DIR` and its
+companions, because git honours those variables over the working directory and `git config` writes
+through them: an inherited value makes the command read, and write, the developer's own repository.
+`.husky/pre-push` unsets the exported set before it runs anything, and every git spawn in
+`script/fork-verify.ts` and its tests is passed the stripped environment.
+
+#### Scenario: A leaked hook environment cannot reach a throwaway repository
+- **WHEN** the suite runs with `GIT_DIR` set to the repository being pushed
+- **THEN** all 18 tests pass and `diffedFiles` still reports files from the throwaway repository
+- **AND** with the strip removed from `diffedFiles` that test fails
+
+#### Scenario: The hook passes with the leak present and leaves the repository alone
+- **WHEN** `.husky/pre-push` runs with `GIT_DIR` and `GIT_WORK_TREE` exported to point at another checkout
+- **THEN** the hook exits 0
+- **AND** that repository's local config keeps `core.bare = false` and gains no `[user]` section
+
+#### Scenario: A bare `git config` under a leak is refused rather than redirected
+- **WHEN** `git config user.email <address>` runs from an unrelated directory with `GIT_DIR` exported, after the hook's unset
+- **THEN** the command fails with "not in a git directory" instead of writing that address into the exported repository
+

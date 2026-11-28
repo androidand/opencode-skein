@@ -53,6 +53,9 @@ now runs them.
 - `gitEnv()` strips the `GIT_*` variables git exports into hooks, and every git spawn in the script and
   the tests uses it. Without it the suite passes outside the hook and fails inside it — see `tasks.md` 7,
   where the hook itself caught that.
+- `.husky/pre-push` unsets that exported set before it runs anything, so a suite with no hygiene of its own
+  cannot write into the repository being pushed either. `tasks.md` 9 names the three `packages/opencode`
+  suites that are exposed today and are left for their own change.
 - Tests: the union-vs-`stale` decision is asserted rather than just implemented (the worktree view
   reports a live exemption as `stale`, the union does not); the refusal is asserted for both
   rewriting flags, including that `fork/manifest.json` is byte-identical afterwards; the source label is
