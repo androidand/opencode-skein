@@ -7,6 +7,7 @@ import {
   acceptedStatus,
   collectDivergence,
   diffedFiles,
+  gitEnv,
   gitHeadReader,
   parseManifest,
   recordAccepted,
@@ -133,7 +134,7 @@ describe("fork-verify divergence gate", () => {
   test("divergence counts drift committed in HEAD even after the worktree is reverted to the baseline", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-verify-diff-"))
     const git = (args: string[]) =>
-      Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe" }).stdout.toString().trim()
+      Bun.spawnSync(["git", ...args], { cwd: dir, env: gitEnv(), stdout: "pipe" }).stdout.toString().trim()
     try {
       git(["init", "-q"])
       git(["config", "user.email", "gate@test"])
@@ -191,6 +192,7 @@ describe("fork-verify divergence gate", () => {
     for (const flag of ["--record-divergence", "--accept-divergence"]) {
       const proc = Bun.spawnSync(["bun", "run", "script/fork-verify.ts", "--worktree-only", flag], {
         cwd: root,
+        env: gitEnv(),
         stdout: "pipe",
         stderr: "pipe",
       })
@@ -209,6 +211,7 @@ describe("fork-verify divergence gate", () => {
     const root = path.resolve(import.meta.dir, "..")
     const proc = Bun.spawnSync(["bun", "run", "script/fork-verify.ts", "--worktree-only"], {
       cwd: root,
+      env: gitEnv(),
       stdout: "pipe",
       stderr: "pipe",
     })
@@ -216,6 +219,58 @@ describe("fork-verify divergence gate", () => {
     expect(out).not.toContain("ACCEPTED DIVERGENCE CHANGED")
     expect(out).toMatch(/0 drifted/)
     expect(proc.exitCode).toBe(0)
+  }, 180_000)
+
+  test("a GIT_* leaked from a hook does not re-point git at the caller's repository", () => {
+    expect(Object.keys(gitEnv()).some((k) => k.startsWith("GIT_"))).toBe(false)
+    const root = path.resolve(import.meta.dir, "..")
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fork-verify-env-"))
+    const spawn = (args: string[], env: Record<string, string>) =>
+      Bun.spawnSync(["git", ...args], { cwd: dir, env, stdout: "pipe" }).stdout.toString().trim()
+    try {
+      const clean = gitEnv()
+      const gitDir = Bun.spawnSync(["git", "rev-parse", "--absolute-git-dir"], {
+        cwd: root,
+        env: clean,
+        stdout: "pipe",
+      })
+        .stdout.toString()
+        .trim()
+      const g = (args: string[]) => spawn(args, clean)
+      g(["init", "-q"])
+      g(["config", "user.email", "gate@test"])
+      g(["config", "user.name", "gate@test"])
+      fs.mkdirSync(path.join(dir, "packages/core/src"), { recursive: true })
+      fs.writeFileSync(path.join(dir, "packages/core/src/a.ts"), "export const a = 1\n")
+      g(["add", "-A"])
+      g(["commit", "-q", "-m", "baseline"])
+      const base = g(["rev-parse", "HEAD"])
+      fs.writeFileSync(path.join(dir, "packages/core/src/b.ts"), "export const b = 1\n")
+      g(["add", "-A"])
+      g(["commit", "-q", "-m", "committed"])
+      fs.rmSync(path.join(dir, "packages/core/src/b.ts"))
+
+      // Exactly what .husky/pre-push exports, and it has to reach the child through the environment
+      // block: Bun children inherit the environment as it was at process start, so mutating
+      // process.env here would not travel — which is also why the leak only ever showed up inside the
+      // hook. A bare git child under the leak sees nothing; `diffedFiles` in the same environment
+      // still has to see this repo.
+      const leaked = { ...clean, GIT_DIR: gitDir }
+      expect(spawn(["diff", "--name-only", base, "HEAD"], leaked)).not.toContain("packages/core/src/b.ts")
+      const probe = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          `const { diffedFiles } = await import(${JSON.stringify(path.join(root, "script", "fork-verify.ts"))})
+           console.log(JSON.stringify([...diffedFiles(${JSON.stringify(dir)}, ${JSON.stringify(base)})]))`,
+        ],
+        { cwd: dir, env: leaked, stdout: "pipe", stderr: "pipe" },
+      )
+      expect(probe.exitCode).toBe(0)
+      expect(JSON.parse(probe.stdout.toString())).toContain("packages/core/src/b.ts")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   }, 180_000)
 
   test("the fork's own manifest reports no accepted entry that drifted from HEAD", () => {

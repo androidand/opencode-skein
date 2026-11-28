@@ -50,6 +50,9 @@ now runs them.
   (`the working copy` under the flag, `HEAD` otherwise). `acceptedStatus` takes a `source` label, default
   `"HEAD"`, so a header cannot print "working copy" over entries that still say "HEAD content".
 - `.husky/pre-push` runs `bun test ./script/fork-verify.test.ts` before `bun run fork:verify`.
+- `gitEnv()` strips the `GIT_*` variables git exports into hooks, and every git spawn in the script and
+  the tests uses it. Without it the suite passes outside the hook and fails inside it — see `tasks.md` 7,
+  where the hook itself caught that.
 - Tests: the union-vs-`stale` decision is asserted rather than just implemented (the worktree view
   reports a live exemption as `stale`, the union does not); the refusal is asserted for both
   rewriting flags, including that `fork/manifest.json` is byte-identical afterwards; the source label is
@@ -62,8 +65,9 @@ now runs them.
 
 ## Impact
 
-- `script/fork-verify.ts`: one early refusal, a `source` label on the drifted messages.
-- `script/fork-verify.test.ts`: 15 → 17 tests; timeouts 60s → 180s on the five git-spawning tests,
+- `script/fork-verify.ts`: one early refusal, a `source` label on the drifted messages, and `gitEnv()`
+  on every git spawn.
+- `script/fork-verify.test.ts`: 15 → 18 tests; timeouts 60s → 180s on the five git-spawning tests,
   because a concurrent `bun install` made the same suite time out twice under 60s and a pre-push
   hook that depends on machine load is a hook people bypass.
 - `.husky/pre-push`: one added command; every push now runs these tests (~5s on an idle machine,

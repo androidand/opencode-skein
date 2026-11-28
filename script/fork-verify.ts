@@ -135,9 +135,21 @@ export function acceptedStatus(
   return status
 }
 
+/**
+ * Git state that leaks in from a hook — `GIT_DIR`, `GIT_WORK_TREE`, `GIT_QUARANTINE_PATH`, … —
+ * re-points every git command at the hook's own repository. Inside `.husky/pre-push` that made a
+ * command aimed at a different repository (a throwaway repo in a test, or a worktree path) read the
+ * hook's object store and quietly return nothing. Strip it and let cwd decide.
+ */
+export const gitEnv = (): Record<string, string> => {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("GIT_") && value !== undefined) env[key] = value
+  return env
+}
+
 /** A file's committed content at `ref`, or undefined when that ref does not carry it. */
 export const gitHeadReader = (root: string, ref = "HEAD"): HeadReader => (rel) => {
-  const proc = Bun.spawnSync(["git", "show", `${ref}:${rel}`], { cwd: root })
+  const proc = Bun.spawnSync(["git", "show", `${ref}:${rel}`], { cwd: root, env: gitEnv() })
   return proc.exitCode === 0 ? proc.stdout.toString() : undefined
 }
 
@@ -158,7 +170,7 @@ export const worktreeReader = (root: string): HeadReader => (rel) => {
  */
 export const diffedFiles = (root: string, base: string): Set<string> => {
   const names = (args: string[]) =>
-    Bun.spawnSync(["git", "diff", "--name-only", ...args], { cwd: root })
+    Bun.spawnSync(["git", "diff", "--name-only", ...args], { cwd: root, env: gitEnv() })
       .stdout.toString()
       .split("\n")
       .filter(Boolean)

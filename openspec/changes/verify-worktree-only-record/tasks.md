@@ -66,10 +66,60 @@ review by `ses_de3feb839ffeq9iywh17XZt0n6`; each was reproduced here before bein
     `bun install` was running (`80.7s` for one real-manifest test, plus a dangling-process kill). Same suite
     ran in 4-5s with the install finished. Raised to 180s: a pre-push hook whose green depends on machine
     load is a hook people route around.
-- [x] 7. Gates.
+- [x] 7. Adding the hook line to `.husky/pre-push` broke the suite — and the hook caught it.
+    **Result (2026-11-28):** the first push after task 5 was refused by the hook:
+    ```
+    (fail) … divergence counts drift committed in HEAD … [49.55ms]
+      Expected to contain: "packages/core/src/drift.ts"   Received: ""
+    husky - pre-push script failed (code 1)
+    ```
+    Cause: git exports `GIT_DIR` (and friends) into hooks. The suite spawns git against throwaway
+    repositories under `$TMPDIR`; with `GIT_DIR` pointing back at the repository being pushed, those
+    commands answered about the outer repo and returned nothing. Every test that used the inherited
+    environment was affected; `diffedFiles` and `gitHeadReader` included. So the tests passed outside
+    the hook and failed inside it — a check that only works when the check is running.
+    **Fix:** `gitEnv()` strips every `GIT_` variable and is passed to each git spawn in
+    `script/fork-verify.ts` and to each spawn in the test file, so a command aimed at another repository
+    answers about that repository. Verified both ways:
+    ```
+    GIT_DIR="$(git rev-parse --absolute-git-dir)" bun test ./script/fork-verify.test.ts → 18 pass, exit 0
+    same command with the strip removed from `diffedFiles`                            → 1 fail, exit 1
+    ```
+    **A Bun behaviour worth recording:** a `Bun.spawnSync` call with no `env` option inherits the
+    environment as it was when the process started, *not* later mutations of `process.env` — confirmed
+    directly (`process.env.PROBE_VAR = …` reached the child only when `env: process.env` was passed
+    explicitly). The first version of the new test set `process.env.GIT_DIR` and so passed with the bug
+    present, asserting nothing. It now spawns a child process with the leak in its environment block,
+    which is `(fail)` when the strip is removed. That is also why the defect never appeared in a normal
+    run: outside a hook there is no `GIT_DIR` in the starting environment to inherit.
+    **What the broken run left behind, and the repair.** The failing hook run was not harmless: the
+    commands in the test ran with `GIT_DIR` pointing at the real repository, so `git init` and
+    `git config user.email gate@test` wrote into it. Two things broke, and both were found only after the
+    push was refused:
+    ```
+    .git/config                core.bare = true          ← `git status` failed in the main checkout AND
+                                                            in every worktree: "must be run in a work tree"
+    .git/config                [user] email/name = gate@test ← every later commit from ANY session in this
+                                                            repository would have been authored gate@test
+    ```
+    Repaired from the main checkout: `git config --file .git/config core.bare false`, then
+    `git config --file .git/config --remove-section user`; the damaged file was copied to
+    `/tmp/opencode-skein-git-config-before-repair` first. Verified after: `git var GIT_AUTHOR_IDENT` →
+    `AndreasS <tantonet@gmail.com>` (from `~/.gitconfig`, so removing the local section restores the real
+    identity rather than leaving none), `git status` and `git worktree list` normal in the main checkout and
+    in both worktrees, and `git log -1 --format="%an <%ae>"` on `62404924a34` still shows the correct author —
+    the injection happened after that commit, so no commit was ever authored by the test. The owner's other
+    session working in that checkout was told what happened and what was reverted.
+    **The lesson, which is the reason `gitEnv()` is not optional here:** a test that shells out to git must
+    own its environment. Inheriting it does not merely read the wrong repository — `git init` and
+    `git config` *write* to it. A unit test had no business editing a developer's `.git/config`, and it only
+    needed a hook to do it.
+- [x] 8. Gates.
+
     **Result (2026-11-28):**
     ```
-    bun test ./script/fork-verify.test.ts   → 17 pass, 0 fail, 49 expect() calls
+    bun test ./script/fork-verify.test.ts   → 18 pass, 0 fail, 53 expect() calls
+    GIT_DIR=$(git rev-parse --absolute-git-dir) bun test ./script/fork-verify.test.ts → 18 pass, exit 0
     bun run fork:verify                     → 290/290 owned, 118/118 patched intact,
                                               0 unregistered (93 accepted pinned, 0 drifted, 0 stale)
     bun run fork:verify --strict            → OK
