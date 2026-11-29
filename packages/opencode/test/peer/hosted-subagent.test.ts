@@ -1,0 +1,100 @@
+// A peer that receives `kind=host` runs the task in a fresh child session under its own
+// permissions, so the first thing it must get right is the parse: a request it misreads as
+// something else is silently dropped, and a malformed one it accepts becomes a child session
+// running with fields it invented. The happy path is asserted as a round trip through the
+// builder the host actually uses, so a change to either side shows up here.
+import { describe, expect, test } from "bun:test"
+import { buildHostedSubagentEnvelope } from "../../src/peer/delegate"
+import { formatPeerEnvelope } from "../../src/peer/envelope"
+import { parseHostedSubagentRequest } from "../../src/peer/hosted-subagent"
+
+const build = (overrides: Partial<Parameters<typeof buildHostedSubagentEnvelope>[0]> = {}) =>
+  buildHostedSubagentEnvelope({
+    taskID: "task_1",
+    callerID: "ses_caller",
+    description: "check the flaky test",
+    prompt: "run bun test test/peer",
+    cwd: "/srv/worktrees/demo",
+    replyTool: "send_peer_message",
+    replyTo: "ses_caller",
+    deadlineMs: 15 * 60_000,
+    ...overrides,
+  })
+
+describe("parseHostedSubagentRequest", () => {
+  test("reads back what buildHostedSubagentEnvelope writes", () => {
+    const request = parseHostedSubagentRequest(build())
+    expect(request).toBeDefined()
+    expect(request?.taskID).toBe("task_1")
+    expect(request?.callerID).toBe("ses_caller")
+    expect(request?.description).toBe("check the flaky test")
+    expect(request?.cwd).toBe("/srv/worktrees/demo")
+    expect(request?.replyTool).toBe("send_peer_message")
+    expect(request?.replyTo).toBe("ses_caller")
+    expect(request?.deadlineMs).toBe(15 * 60_000)
+    expect(request?.prompt).toBe("run bun test test/peer")
+  })
+
+  test("keeps a multi-line prompt whole", () => {
+    const prompt = "first line\n\n  indented\nlast line"
+    const request = parseHostedSubagentRequest(build({ prompt }))
+    expect(request?.prompt).toBe(prompt.trim())
+  })
+
+  test("a message with no envelope is not a hosted request", () => {
+    expect(parseHostedSubagentRequest("just some text")).toBeUndefined()
+  })
+
+  test("a notify is not a hosted request", () => {
+    const text = formatPeerEnvelope({ mode: "notify", messageID: "msg_1", taskID: "task_1", kind: "host" }, "body")
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+
+  test("the default request kind is not a hosted request", () => {
+    const text = formatPeerEnvelope(
+      { mode: "request", messageID: "msg_1", taskID: "task_1", deadlineMinutes: 5 },
+      "Hosted subagent from session ses_caller. Work in /srv.\nDescription: x.\nreply with send_peer_message to \"ses_caller\"\nReply within 5 min or the task is reassigned.\n\nprompt",
+    )
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+
+  test("a hosted request with no task id is refused", () => {
+    const text = formatPeerEnvelope(
+      { mode: "request", messageID: "msg_1", kind: "host", deadlineMinutes: 5 },
+      "Hosted subagent from session ses_caller. Work in /srv.\nDescription: x.\nreply with send_peer_message to \"ses_caller\"\nReply within 5 min or the task is reassigned.\n\nprompt",
+    )
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+
+  test("a hosted request with no deadline is refused", () => {
+    const text = formatPeerEnvelope(
+      { mode: "request", messageID: "msg_1", taskID: "task_1", kind: "host" },
+      "Hosted subagent from session ses_caller. Work in /srv.\nDescription: x.\nreply with send_peer_message to \"ses_caller\"\n\nprompt",
+    )
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+
+  test("a body that does not say who is calling is refused", () => {
+    const text = formatPeerEnvelope(
+      { mode: "request", messageID: "msg_1", taskID: "task_1", kind: "host", deadlineMinutes: 5 },
+      "Please do this.\nDescription: x.\nreply with send_peer_message to \"ses_caller\"\n\nprompt",
+    )
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+
+  test("a body with no description line is refused", () => {
+    const text = formatPeerEnvelope(
+      { mode: "request", messageID: "msg_1", taskID: "task_1", kind: "host", deadlineMinutes: 5 },
+      "Hosted subagent from session ses_caller. Work in /srv.\nreply with send_peer_message to \"ses_caller\"\n\nprompt",
+    )
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+
+  test("a reply envelope is not a hosted request", () => {
+    const text = formatPeerEnvelope(
+      { mode: "reply", messageID: "msg_1", taskID: "task_1", kind: "host", inReplyTo: "msg_0" },
+      "Hosted subagent from session ses_caller. Work in /srv.\nDescription: x.\nreply with send_peer_message to \"ses_caller\"\n\nprompt",
+    )
+    expect(parseHostedSubagentRequest(text)).toBeUndefined()
+  })
+})

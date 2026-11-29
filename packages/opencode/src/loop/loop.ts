@@ -72,6 +72,37 @@ export const DefaultIntervalSeconds = 2
 /** Idle-watch polling: first poll after at least this long, doubling up to the cap. */
 export const WatchMinMs = 250
 export const WatchMaxMs = 30_000
+
+/**
+ * The idle-watch delay, in ms. A drained tick waits at least `WatchMinMs` (or the loop's own
+ * interval), and every further drained tick doubles it up to `WatchMaxMs`. A tick that finds
+ * work sets this back to 0, so the next empty tick starts from the base again. It is a pure
+ * function because a watch that never doubles polls the board on every tick and one that never
+ * caps stalls the run for half an hour, and a test that proves either by waiting is a test
+ * nobody runs.
+ */
+export function nextWatchMs(currentMs: number, intervalSeconds: number): number {
+  if (currentMs <= 0) return Math.max(WatchMinMs, intervalSeconds * 1000)
+  return Math.min(WatchMaxMs, currentMs * 2)
+}
+
+/** Idle waits after the board came up empty: 30 s, then 2 min, then a 10 min cap. */
+const IdleStagesMs = [30_000, 120_000, 600_000]
+
+/**
+ * The idle wait after the board has been empty for `consecutiveIdle` ticks.
+ *
+ * Two things the index has to get right, and neither is visible by watching a running loop. The
+ * counter resets to 0 when an inbox message arrives, and 0 must mean the SHORTEST wait —
+ * indexing as `stages[0 - 1]` yields undefined and falls through to the longest stage, so the
+ * case meant to hurry a run up would have made it wait ten minutes. And the stage table needs
+ * every stage the comment promises: with two entries the 10-minute cap was unreachable, so a
+ * long-idle loop polled every 2 minutes instead of settling.
+ */
+export function idleDelayMs(consecutiveIdle: number): number {
+  const stage = Math.min(Math.max(consecutiveIdle, 1), IdleStagesMs.length) - 1
+  return IdleStagesMs[stage] ?? IdleStagesMs[IdleStagesMs.length - 1]
+}
 // Keep at most this many IterationInfo entries in the state payload.
 // After this cap the full count is still tracked via info.iteration.
 // Without a cap the iterations array grows to thousands of entries, making
@@ -1380,7 +1411,7 @@ export const layer = Layer.effect(
                 }))
                 yield* emit(id)
               }
-              watchMs = watchMs === 0 ? Math.max(WatchMinMs, (record.info.interval ?? 0) * 1000) : Math.min(WatchMaxMs, watchMs * 2)
+              watchMs = nextWatchMs(watchMs, record.info.interval ?? 0)
               // Sleep in short slices so cancel and pause are felt promptly, not after the backoff,
               // and wake the moment the openspec files change. Re-resolving the queue shells out to
               // git once per change, so it must not happen on every poll of an idle agent: it runs
@@ -1424,8 +1455,7 @@ export const layer = Layer.effect(
               queue: { ...current.queue!, consecutiveIdle: nextIdle },
               noProgressStreak: 0,
             }))
-            const stages = [30_000, 120_000]
-            yield* waitBetween(id, stages[Math.min(nextIdle, stages.length) - 1] ?? 600_000)
+            yield* waitBetween(id, idleDelayMs(nextIdle))
             return
           }
 
