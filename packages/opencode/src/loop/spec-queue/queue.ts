@@ -8,7 +8,7 @@ import fs from "fs"
 import path from "path"
 
 import { parseTasksMd, type TaskItem } from "./tasks-md"
-import { readChangeFile } from "./branch-read"
+import { changeDirectory, changeWorktrees, readChangeFile } from "./branch-read"
 
 /** Directories under openspec/changes/ that are never queue candidates. */
 const EXCLUDED = new Set(["archive", "_repo", "todo"])
@@ -48,6 +48,11 @@ export const DefaultPriority = 100
  * queue (which shells out to git once per change) only when something changed, and on a slow
  * timer for branch-only changes. `tasks.md` and `.skein/blocker.md` of every candidate, plus
  * which candidates exist. Deliberately a string: equality is all anyone needs.
+ *
+ * It stats the root checkout, so a change worked in a linked worktree does not move it.
+ * That is the same blind spot as a change that only exists on a branch, and idle-watch
+ * already covers it: the backoff expiry re-resolves regardless. Resolving worktrees here
+ * would put a git spawn in a loop that polls every 250ms.
  */
 export function queueFingerprint(root: string): string {
   const changesDir = path.join(root, "openspec", "changes")
@@ -128,8 +133,8 @@ export function compareOrder(a: ChangeOrder, b: ChangeOrder): number {
   return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0
 }
 
-function readTasks(root: string, slug: string): TaskItem[] | undefined {
-  const content = readChangeFile(root, slug, `openspec/changes/${slug}/tasks.md`)
+function readTasks(root: string, slug: string, worktrees?: Map<string, string>): TaskItem[] | undefined {
+  const content = readChangeFile(root, slug, `openspec/changes/${slug}/tasks.md`, worktrees)
   if (content === undefined) return undefined
   return parseTasksMd(content)
 }
@@ -155,10 +160,11 @@ export function resolveQueue(root: string, only?: readonly string[], claimedSlug
     .map((entry) => entry.name)
     .sort()
   const order = only ? only.filter((slug) => listed.includes(slug)) : listed
+  const worktrees = changeWorktrees(root)
 
   for (const slug of order) {
-    const directory = path.join(changesDir, slug)
-    const tasks = readTasks(root, slug)
+    const directory = changeDirectory(root, slug, worktrees)
+    const tasks = readTasks(root, slug, worktrees)
     if (!tasks || tasks.length === 0) continue
     if (hasBlocker(directory)) {
       result.quarantined.push(slug)
@@ -241,7 +247,7 @@ export function retryQuarantined(root: string, only?: readonly string[]): string
   const cleared: string[] = []
   const queue = resolveQueue(root, only)
   for (const slug of queue.quarantined) {
-    const directory = path.join(root, "openspec", "changes", slug)
+    const directory = changeDirectory(root, slug)
     const file = path.join(directory, ".skein", "blocker.md")
     let text: string
     try {
