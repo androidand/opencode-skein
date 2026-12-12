@@ -196,6 +196,7 @@
     "packages/opencode/test/loop/personas.test.ts",
     "packages/opencode/test/loop/queue-authority.test.ts",
     "packages/opencode/test/loop/queue-mode.test.ts",
+    "packages/opencode/test/loop/queue-worktree.test.ts",
     "packages/opencode/test/loop/similarity.test.ts",
     "packages/opencode/test/loop/spec-queue.test.ts",
     "packages/opencode/test/loop/stop-reason.test.ts",
