@@ -1291,13 +1291,25 @@ it.instance(
       expect(info.mode).toBe("prompt")
       expect(info.eternal).toBe(true)
 
-      const final = yield* waitForTerminal(info.id, 30)
+      yield* waitFor(
+        "the handed-over loop never drained and started watching",
+        loop.get(info.id).pipe(Effect.map((l) => l?.watching === true)),
+        30,
+      )
+      const live = yield* loop.get(info.id)
 
-      // Not "completed" after one iteration and stopped — the backlog had
-      // planned work, so the loop kept going as a queue run.
-      expect(final.mode).toBe("crew")
-      expect(final.status).toBe("completed")
-      expect(final.report).toContain("eternal-fixture-change: quarantined")
+      // Not "completed" after one iteration and stopped: the backlog had planned
+      // work, so the loop kept going as a queue run, and it keeps watching after.
+      expect(live?.mode).toBe("crew")
+      expect(live?.status).toBe("running")
+      expect(live?.report).toContain("eternal-fixture-change: quarantined")
+
+      // The instruction the loop was started with is not dropped at the handoff,
+      // and the crew run is told how a crew works.
+      const briefs = (yield* llm.inputs).map((body) => JSON.stringify(body)).filter((body) => body.includes("unattended queue run"))
+      expect(briefs[0]).toContain("applies to every iteration:\\nfinish the quick task")
+      expect(briefs[0]).toContain("## Crew charter")
+      yield* loop.cancel(info.id)
     }),
   { config: {} },
 )
@@ -1416,4 +1428,208 @@ it.instance(
       expect(done.report).toContain("loop run died")
     }),
   { config: {} },
+)
+
+// --- a run that survives the night -------------------------------------------
+
+it.instance(
+  "a failed model turn is retried, and does not end a plain loop",
+  () =>
+    Effect.gen(function* () {
+      const { directory: dir } = yield* TestInstance
+      const llm = yield* TestLLMServer
+      yield* writeConfig(dir, providerCfg(llm.url))
+      const loop = yield* Loop.Service
+      yield* llm.error(400, { error: { message: "the model server is restarting" } })
+      yield* llm.text("done <promise>COMPLETE</promise>")
+
+      const info = yield* loop.create({ prompt: "do the work", interval: 0, maxIterations: 1 })
+      const final = yield* waitForTerminal(info.id, 30)
+      expect(final.status).toBe("completed")
+      expect(final.iteration).toBe(1)
+    }),
+  { config: {} },
+)
+
+it.instance(
+  "failed model turns do not quarantine the change being worked on",
+  () =>
+    Effect.gen(function* () {
+      const { directory: dir } = yield* TestInstance
+      const llm = yield* TestLLMServer
+      yield* writeConfig(dir, providerCfg(llm.url))
+      const changeDir = writeChange(dir, "outage-change", "- [ ] 1.1 the work\n")
+      const loop = yield* Loop.Service
+      for (let i = 0; i < 6; i++) yield* llm.error(400, { error: { message: "the model server is restarting" } })
+      yield* llm.tool("write", { filePath: path.join(changeDir, "tasks.md"), content: "- [x] 1.1 the work\n" })
+      yield* llm.text("done")
+
+      const info = yield* loop.create({
+        prompt: "",
+        mode: "queue",
+        interval: 0,
+        queueOptions: { testCommand: "exit 0", verifyCommand: "exit 0", defaultBranch: "main" },
+      })
+      yield* waitFor(
+        "the change never got past implement",
+        loop.get(info.id).pipe(Effect.map((l) => l?.currentGate === "commit")),
+        40,
+      )
+      expect(fs.existsSync(path.join(changeDir, ".skein", "blocker.md"))).toBe(false)
+      yield* loop.cancel(info.id)
+    }),
+  { config: {} },
+)
+
+it.instance(
+  "a session waits while other sessions hold every open change, instead of stopping",
+  () =>
+    Effect.gen(function* () {
+      const { directory: dir } = yield* TestInstance
+      const llm = yield* TestLLMServer
+      yield* writeConfig(dir, providerCfg(llm.url))
+      const held = writeChange(dir, "held-by-another", "- [ ] 1.1 the work\n")
+      const loop = yield* Loop.Service
+      const claims = yield* Claim.Service
+      const project = yield* (yield* Project.Service).fromDirectory(dir)
+      const session = yield* (yield* Session.Service).create({ title: "another session" })
+      const claim = yield* claims.claim({
+        projectID: project.project.id,
+        slug: "held-by-another",
+        holderSession: session.id,
+        gate: "implement",
+      })
+
+      const info = yield* loop.create({ prompt: "", mode: "queue", interval: 0, queueWatch: true })
+      yield* waitFor("the loop did not wait", loop.get(info.id).pipe(Effect.map((l) => l?.watching === true)))
+
+      // The other session gives up on it: still nothing to do here, still no reason to stop.
+      fs.mkdirSync(path.join(held, ".skein"))
+      fs.writeFileSync(path.join(held, ".skein", "blocker.md"), "blocked")
+      yield* claims.release(claim.id, "quarantined")
+      yield* Effect.sleep("2 seconds")
+      expect((yield* loop.get(info.id))?.status).toBe("running")
+      yield* loop.cancel(info.id)
+    }),
+  { config: {} },
+)
+
+// --- from a plain loop to a merged pull request --------------------------------
+//
+// A real remote (reached through a stand-in ssh, so origin can be a github.com
+// address) and a stand-in `gh` that records what it was asked to merge. The gate
+// shell gets `gh` as an exported function, because a login shell rebuilds PATH.
+const forgeFixture = Effect.fn("test.forgeFixture")(function* (dir: string) {
+  const base = `${dir}-forge`
+  const bin = path.join(base, "bin")
+  fs.mkdirSync(bin, { recursive: true })
+  fs.writeFileSync(
+    path.join(bin, "gh"),
+    `#!/bin/bash
+case "$1 $2" in
+  "repo view") echo '{"visibility":"PRIVATE","isInOrganization":false,"viewerPermission":"ADMIN"}' ;;
+  "pr list")
+    if [ ! -f "${base}/body" ]; then echo '[]'; exit 0; fi
+    sha=$(git --git-dir="${base}/someone/app.git" rev-parse "$4")
+    echo '[{"number":7,"state":"OPEN","url":"https://example.com/pr/7","mergeable":"MERGEABLE","headRefOid":"'$sha'","baseRefName":"main","body":"'$(cat "${base}/body")'"}]' ;;
+  "pr checks") exit 0 ;;
+  "pr merge") echo "$@" >> "${base}/merged" ;;
+  *) echo "unexpected gh $@" >&2; exit 1 ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  fs.writeFileSync(path.join(bin, "ssh"), `#!/bin/bash\ncd "${base}" && eval "\${!#}"\n`, { mode: 0o755 })
+  const saved = { PATH: process.env["PATH"], fn: process.env["BASH_FUNC_gh%%"] }
+  process.env["PATH"] = `${bin}:${saved.PATH}`
+  process.env["BASH_FUNC_gh%%"] = `() { "${bin}/gh" "$@"; }`
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      process.env["PATH"] = saved.PATH
+      if (saved.fn === undefined) delete process.env["BASH_FUNC_gh%%"]
+      else process.env["BASH_FUNC_gh%%"] = saved.fn
+      fs.rmSync(base, { recursive: true, force: true })
+    }),
+  )
+  const sh = (command: string) => Effect.promise(() => Bun.$`bash -c ${command}`.cwd(dir).quiet().nothrow().text())
+  yield* sh(`git init -q --bare "${base}/someone/app.git"`)
+  yield* sh(`git init -q -b main; git checkout -q -B main; git config user.email t@t.t; git config user.name t`)
+  yield* sh(`git config core.sshCommand "${bin}/ssh"`)
+  fs.writeFileSync(path.join(dir, ".gitignore"), "/openspec\n/opencode.json\n")
+  yield* sh(`git add .gitignore && git commit -q -m init`)
+  yield* sh(`git remote remove origin; git remote add origin git@github.com:someone/app.git`)
+  yield* sh(`git push -q origin main && git fetch -q origin && git remote set-head origin main`)
+  return { base, sh, merged: () => (fs.existsSync(`${base}/merged`) ? fs.readFileSync(`${base}/merged`, "utf8") : "") }
+})
+
+const finishes = (file: string) =>
+  Effect.gen(function* () {
+    const { directory: dir } = yield* TestInstance
+    const llm = yield* TestLLMServer
+    // The test gate passes only in the change's worktree, where the file is.
+    yield* writeConfig(dir, {
+      ...providerCfg(llm.url),
+      experimental: { queue_gate: { test_command: `test -f ${file}`, verify_command: "true" } },
+    })
+    const changeDir = writeChange(dir, "shipped", "- [ ] 1.1 the work\n")
+    const forge = yield* forgeFixture(dir)
+    const worktree = path.join(forge.base, "worktree")
+
+    yield* llm.text("planned <promise>COMPLETE</promise>")
+    yield* llm.tool("bash", {
+      description: "do the work in a worktree and push it",
+      command: [
+        `git worktree add -q -b feat/12-shipped "${worktree}" origin/main`,
+        `cd "${worktree}"`,
+        `mkdir -p "$(dirname ${file})"`,
+        `echo x > ${file}`,
+        `git add ${file}`,
+        `git commit -q -m work`,
+        `git push -u origin feat/12-shipped`,
+      ].join(" && "),
+    })
+    yield* llm.tool("write", { filePath: path.join(changeDir, "tasks.md"), content: "- [x] 1.1 the work\n" })
+    yield* llm.text("implemented")
+    yield* llm.tool("bash", { description: "open the pull request", command: `echo "Review: self" > "${forge.base}/body"` })
+    yield* llm.text("opened the pull request")
+
+    const loop = yield* Loop.Service
+    const info = yield* loop.create({ prompt: "build the app together", interval: 0 })
+    yield* waitFor(
+      "the loop never finished the change",
+      loop.get(info.id).pipe(Effect.map((l) => l?.watching === true || l?.status === "error")),
+      60,
+    )
+    const report = (yield* loop.get(info.id))?.report ?? ""
+    const sha = (yield* forge.sh(`git --git-dir="${forge.base}/someone/app.git" rev-parse feat/12-shipped`)).trim()
+    const sent = (yield* llm.inputs).map((body) => JSON.stringify(body))
+    yield* loop.cancel(info.id)
+    return { report, sha, sent, merged: forge.merged() }
+  })
+
+it.instance(
+  "a plain loop takes planned work all the way to a merged pull request",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* finishes("src/feature.ts")
+      expect(result.report).toContain("shipped: completed")
+      expect(result.report).toContain("merged https://example.com/pr/7")
+      expect(result.merged).toBe(`pr merge 7 --squash --match-head-commit ${result.sha}\n`)
+      expect(result.sent.join("\n")).toContain("wt start shipped")
+    }),
+  { config: {} },
+  120_000,
+)
+
+it.instance(
+  "a high-risk change is left as an open pull request, and the loop goes on",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* finishes("src/auth/login.ts")
+      expect(result.report).toContain("shipped: completed")
+      expect(result.report).toContain("waits for you")
+      expect(result.merged).toBe("")
+    }),
+  { config: {} },
+  120_000,
 )

@@ -98,9 +98,12 @@
     "packages/opencode/src/loop/spec-queue/authority.ts",
     "packages/opencode/src/loop/spec-queue/branch-read.ts",
     "packages/opencode/src/loop/spec-queue/brief.ts",
+    "packages/opencode/src/loop/spec-queue/finish.ts",
     "packages/opencode/src/loop/spec-queue/gates.ts",
     "packages/opencode/src/loop/spec-queue/personas.ts",
     "packages/opencode/src/loop/spec-queue/queue.ts",
+    "packages/opencode/src/loop/spec-queue/repo-gates.ts",
+    "packages/opencode/src/loop/spec-queue/risk.ts",
     "packages/opencode/src/loop/spec-queue/tasks-md.ts",
     "packages/opencode/src/loop/spec-queue/work-source.ts",
     "packages/opencode/src/loop/stop-reason.ts",
@@ -198,6 +201,7 @@
     "packages/opencode/test/loop/queue-mode.test.ts",
     "packages/opencode/test/loop/queue-worktree.test.ts",
     "packages/opencode/test/loop/similarity.test.ts",
+    "packages/opencode/test/loop/queue-finish.test.ts",
     "packages/opencode/test/loop/spec-queue.test.ts",
     "packages/opencode/test/loop/stop-reason.test.ts",
     "packages/opencode/test/loop/work-source.test.ts",
@@ -636,6 +640,16 @@
       "file": "packages/opencode/src/session/summary.ts",
       "marker": "fork: processor.ts calls summarize() on",
       "note": "Fork edit to an upstream file (+55/-22 vs baseline). Marker is a string the fork's edit introduces and upstream does not contain, so a merge that reverts the edit fails fork:verify."
+    },
+    {
+      "file": "packages/opencode/src/tool/question.ts",
+      "marker": "Unattended.policyOf",
+      "note": "queue-finish-lifecycle: an unattended session is told to decide instead of waiting forever for an answer."
+    },
+    {
+      "file": "packages/opencode/test/tool/question.test.ts",
+      "marker": "ses_unattended-question",
+      "note": "queue-finish-lifecycle: covers the unattended answer and the watched session that is still asked."
     },
     {
       "file": "packages/opencode/src/session/tools.ts",

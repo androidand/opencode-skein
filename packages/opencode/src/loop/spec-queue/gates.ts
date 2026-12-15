@@ -119,13 +119,30 @@ export async function evaluateCommit(exec: Exec, change: QueueChange, options: G
     if (!allowed.ok) return { gate: "commit", passed: false, output: `commit refused by publish policy: ${allowed.reason}` }
   }
   const touched = await exec(`git log -1 --name-only -- openspec/changes/${change.slug}`)
-  if (touched.code !== 0 || touched.output.trim() === "") {
-    return {
-      gate: "commit",
-      passed: false,
-      output: `no commit touching openspec/changes/${change.slug} found on ${name}`,
-    }
+  if (touched.code === 0 && touched.output.trim() !== "") return cleanTree(exec)
+
+  const ignored = await exec(
+    // A symlinked openspec (a shared, untracked spec folder) is ignored as the link itself.
+    `git check-ignore -q openspec || git check-ignore -q openspec/changes/${change.slug}`,
+  )
+  if (ignored.code === 0) {
+    // The change's folder is not in git here, so no commit can ever touch it. The
+    // work is committed when the branch is ahead of the default branch.
+    const ahead = await exec(
+      `git rev-list --count origin/${options.defaultBranch}..HEAD 2>/dev/null || git rev-list --count ${options.defaultBranch}..HEAD`,
+    )
+    if (ahead.code !== 0 || !(Number(ahead.output.trim()) > 0))
+      return { gate: "commit", passed: false, output: `no commits on ${name} ahead of ${options.defaultBranch}` }
+    return cleanTree(exec)
   }
+  return {
+    gate: "commit",
+    passed: false,
+    output: `no commit touching openspec/changes/${change.slug} found on ${name}`,
+  }
+}
+
+async function cleanTree(exec: Exec): Promise<GateOutcome> {
   const dirty = await exec("git status --porcelain")
   if (dirty.output.trim() !== "") {
     return { gate: "commit", passed: false, output: `working tree still dirty:\n${dirty.output}` }

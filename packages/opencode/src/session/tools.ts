@@ -129,7 +129,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
           permission: req.permission,
           patterns: req.patterns,
           autoEnabled: yield* autoMode.isEnabled(),
-          queueCeiling: QueueAuthority.deniesPush(mergedRuleset),
+          queueCeiling: QueueAuthority.hasCeiling(mergedRuleset),
         })
         if (verdict === "allow") return
         if (verdict === "deny") {

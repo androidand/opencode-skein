@@ -15,6 +15,8 @@
 // is what defeats env-prefix (`FOO=1 git push`), flag-interposition
 // (`git -c k=v push`), and path-qualified (`/usr/bin/git push`) forms.
 import type { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import { Wildcard } from "@opencode-ai/core/util/wildcard"
+import type { PublishPolicy } from "@/policy/publish-policy"
 
 const deny = (pattern: string): PermissionV1.Rule => ({ permission: "bash", pattern, action: "deny" })
 
@@ -85,12 +87,72 @@ export const CredentialEnvKeys: readonly string[] = [
 ]
 
 /**
- * True when a ruleset denies pushing — the signal that this session is an
- * unattended run whose shell must also be credential-less.
+ * The ceiling for a session whose user granted publishing in this repository
+ * (PublishPolicy.resolve). The last matching rule decides, so the order is the
+ * mechanism: the whole ceiling, then the granted pushes, then the push shapes no
+ * grant covers.
+ *
+ * The allows start at `git push <remote>`, so an env prefix, `git -c …` or a flag
+ * before the remote does not match and stays denied. `rtk` is listed because the
+ * shell may rewrite commands through it. The closing denies name `push`, so they
+ * never refuse reading history (`git diff HEAD`).
  */
-export function deniesPush(ruleset: PermissionV1.Ruleset | undefined): boolean {
+export function grantRules(grant: PublishPolicy.Grant): PermissionV1.Ruleset {
+  const pushes = ["git push", "git push -u", "rtk git push", "rtk git push -u"].flatMap((command) =>
+    grant.policy.push.remotes.flatMap((remote) =>
+      grant.policy.push.branches.map(
+        (branch): PermissionV1.Rule => ({ permission: "bash", pattern: `${command} ${remote} ${branch}`, action: "allow" }),
+      ),
+    ),
+  )
+  const closing = grant.policy.push.remotes.flatMap((remote) => [
+    // No branch named: git picks one, and it may be the default branch.
+    `*git push ${remote}`,
+    `*git push -u ${remote}`,
+    // Flags after the remote: --force, --delete, -d, --all, --tags.
+    `*git push ${remote}* -*`,
+    `*git push -u ${remote}* -*`,
+  ])
+  return [
+    ...QueueDenyRules,
+    ...pushes,
+    ...closing.map(deny),
+    deny(`*git push* ${grant.defaultBranch} *`),
+    deny("*git push* HEAD *"),
+    deny("*git push* . *"),
+    deny("*git push* tag *"),
+    ...UnreadableRefs.map((text) => deny(`*git push*${text}*`)),
+  ]
+}
+
+// Refspecs, full ref names, and anything the shell expands or unquotes before git
+// sees it: the name checks in grantRules could not recognise the default branch.
+//
+// RESIDUAL: a backslash inside a name (`ma\in`) is not caught, because Wildcard
+// reads it as "/". Like a script that pushes, that is deliberate evasion, which a
+// pattern cannot stop.
+const UnreadableRefs = [":", "+", "@", "refs/", "heads/", '"', "'", "`", "$", "{", "["]
+
+/**
+ * True when a ruleset carries the ceiling: this session is an unattended run,
+ * with or without a publish grant.
+ */
+export function hasCeiling(ruleset: PermissionV1.Ruleset | undefined): boolean {
   if (!ruleset) return false
   return ruleset.some((rule) => rule.action === "deny" && rule.pattern.includes("push"))
+}
+
+/**
+ * True when that session may not push at all, so its shell must also be without
+ * credentials. A grant is an allow that no later blanket deny takes back.
+ */
+export function deniesPush(ruleset: PermissionV1.Ruleset | undefined): boolean {
+  if (!ruleset || !hasCeiling(ruleset)) return false
+  const granted = ruleset.findLastIndex((rule) => rule.action === "allow" && rule.pattern.startsWith("git push "))
+  if (granted === -1) return true
+  return ruleset
+    .slice(granted + 1)
+    .some((rule) => rule.action === "deny" && Wildcard.match("git push origin feat/example", rule.pattern))
 }
 
 /**

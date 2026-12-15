@@ -51,7 +51,12 @@ import {
   type QueueChange,
 } from "./spec-queue/queue"
 import { getWorkItems, claimChange, releaseChange } from "./spec-queue/work-source"
-import { QueueAuthority, QueueDenyRules, withoutCredentials } from "./spec-queue/authority"
+import { grantRules, QueueDenyRules } from "./spec-queue/authority"
+import { PublishPolicy } from "@/policy/publish-policy"
+import { evaluateFinish } from "./spec-queue/finish"
+import { repoGates } from "./spec-queue/repo-gates"
+import { changeDirectory, changeWorktree, readChangeFile } from "./spec-queue/branch-read"
+import { parseTasksMd } from "./spec-queue/tasks-md"
 import { AgentGates, readVerdict, resolvePersonas, type PersonaBindings } from "./spec-queue/personas"
 import { Claim } from "./crew/claims"
 import { Project } from "@/project/project"
@@ -84,6 +89,19 @@ export const WatchMaxMs = 30_000
 export function nextWatchMs(currentMs: number, intervalSeconds: number): number {
   if (currentMs <= 0) return Math.max(WatchMinMs, intervalSeconds * 1000)
   return Math.min(WatchMaxMs, currentMs * 2)
+}
+
+/** Failed model turns in a row before a run gives up. With the backoff below, most of a night. */
+export const TurnErrorLimit = 60
+const TurnErrorMaxMs = 600_000
+
+/**
+ * The wait before retrying a turn that failed, in ms. A local model server that
+ * restarts or is busy fails turns for minutes; that says nothing about the work, so
+ * it must neither end the run nor count against the change.
+ */
+export function turnErrorDelayMs(failures: number, intervalSeconds: number): number {
+  return Math.min(TurnErrorMaxMs, Math.max(WatchMinMs, intervalSeconds * 1000) * 2 ** (failures - 1))
 }
 
 /** Idle waits after the board came up empty: 30 s, then 2 min, then a 10 min cap. */
@@ -344,6 +362,8 @@ type QueueState = {
   watch?: boolean
   syncs: { slug: string; ok: boolean; output: string }[]
   pushes: { slug: string; branch: string; ok: boolean; output: string }[]
+  /** How each published change ended: merged, or left for the user. */
+  finished: { slug: string; merged: boolean; note: string }[]
   outcomes: ChangeOutcome[]
   consecutiveQuarantines: number
   anyGatePassed: boolean
@@ -361,6 +381,12 @@ type Record_ = {
   // of a verbatim re-send of the same prompt it just failed to act on.
   lastOutcome?: PreviousOutcome
   noProgressStreak: number
+  // Failed model turns in a row. Reset by any turn that works.
+  turnErrors?: number
+  // The publish authority the session's rules were built from.
+  grant?: PublishPolicy.Grant
+  // The rules `applyCeiling` put at the end of the session's ruleset.
+  ceiling?: PermissionV1.Ruleset
   // Corrections given while the run is live (`/nudge`). Distinct from the
   // run's initial `--guidance`: guidance is the standing instruction it
   // started with, these arrived later because it was going the wrong way, and
@@ -625,6 +651,29 @@ export const layer = Layer.effect(
         yield* emit(id)
       })
 
+    /**
+     * Waits after a failed model turn. False when the run should give up: too many
+     * failures in a row, or the loop was stopped meanwhile. The failed turn does not
+     * use up an iteration.
+     */
+    const retryTurn = (id: LoopID, iteration: number) =>
+      Effect.gen(function* () {
+        const record = yield* patch(id, (current) => ({
+          ...current,
+          turnErrors: (current.turnErrors ?? 0) + 1,
+          info: { ...current.info, iteration: iteration - 1 },
+        }))
+        if (!record?.turnErrors || record.turnErrors >= TurnErrorLimit) return false
+        const delay = turnErrorDelayMs(record.turnErrors, record.info.interval ?? DefaultIntervalSeconds)
+        yield* Effect.logWarning("loop turn failed — retrying", {
+          "loop.id": id,
+          failures: record.turnErrors,
+          "retry.ms": delay,
+        })
+        yield* waitBetween(id, delay)
+        return (yield* Ref.get(state)).get(id)?.info.status === "running"
+      })
+
     const run = (id: LoopID): Effect.Effect<void> =>
       Effect.gen(function* () {
         while (true) {
@@ -720,6 +769,7 @@ export const layer = Layer.effect(
           yield* emit(id)
 
           if (result.error) {
+            if (yield* retryTurn(id, result.iteration)) continue
             yield* finalize(id, "error")
             return
           }
@@ -754,6 +804,7 @@ export const layer = Layer.effect(
           yield* patch(id, (current) => ({
             ...current,
             lastOutput: result.output,
+            turnErrors: 0,
             lastOutcome: {
               toolCalls: result.toolCalls,
               outputLength: result.outputLength,
@@ -824,21 +875,24 @@ export const layer = Layer.effect(
     // a prompt box every time is not a workflow, and the built-in default
     // (`bun test` at the repo root) is wrong for any repo that refuses to run
     // tests from the root — this one included.
-    const gateOptions = (exec: Exec, overrides?: CreateInput["queueOptions"]) =>
+    //
+    // The repository's own answer (its config, then what its files show) comes
+    // before the merged config, because the merged config includes the user's global
+    // one and a global `go test ./...` fails every TypeScript repository.
+    const gateOptions = (root: string, exec: Exec, overrides?: CreateInput["queueOptions"]) =>
       Effect.gen(function* () {
+        const own = repoGates(root)
         const cfg = yield* config.get().pipe(Effect.orElseSucceed(() => ({}) as never))
         const fromConfig = (cfg as { experimental?: { queue_gate?: QueueGateConfig } }).experimental?.queue_gate
-        return yield* Effect.promise(async (): Promise<GateOptions> => {
-          const detect = async () => {
-            const head = await exec("git symbolic-ref --short refs/remotes/origin/HEAD")
-            return head.code === 0 && head.output.trim() ? head.output.trim().replace(/^origin\//, "") : "main"
-          }
-          return {
-            testCommand: overrides?.testCommand ?? fromConfig?.test_command ?? "bun test",
-            verifyCommand: overrides?.verifyCommand ?? fromConfig?.verify_command ?? "bun run typecheck",
-            defaultBranch: overrides?.defaultBranch ?? fromConfig?.default_branch ?? (await detect()),
-          }
-        })
+        const detected = yield* Effect.promise(() => exec("git symbolic-ref --short refs/remotes/origin/HEAD"))
+        const head = detected.code === 0 ? detected.output.trim().replace(/^origin\//, "") : ""
+        return {
+          testCommand: overrides?.testCommand ?? own?.test_command ?? fromConfig?.test_command ?? "bun test",
+          verifyCommand:
+            overrides?.verifyCommand ?? own?.verify_command ?? fromConfig?.verify_command ?? "bun run typecheck",
+          defaultBranch:
+            overrides?.defaultBranch ?? own?.default_branch ?? (head || undefined) ?? fromConfig?.default_branch ?? "main",
+        } satisfies GateOptions as GateOptions
       })
 
     /**
@@ -878,11 +932,14 @@ export const layer = Layer.effect(
       })
 
     /** Resolved gate working directory: per-loop, then config, then the repo root. */
-    const gateCwd = (record: Record_ | undefined) =>
+    const gateCwd = (record: Record_ | undefined, slug?: string) =>
       Effect.gen(function* () {
         const cfg = yield* config.get().pipe(Effect.orElseSucceed(() => ({}) as never))
         const fromConfig = (cfg as { experimental?: { queue_gate?: QueueGateConfig } }).experimental?.queue_gate
-        const base = record?.info.directory ?? process.cwd()
+        const root = record?.info.directory ?? process.cwd()
+        // The work is in the worktree that holds the change's branch. Testing the
+        // directory the loop was started in would test some other branch.
+        const base = (slug && changeWorktree(root, slug)) || root
         const configured = record?.queue?.options?.cwd ?? fromConfig?.cwd
         if (!configured) return base
         // A relative cwd is relative to the REPO, not to wherever the server
@@ -989,7 +1046,12 @@ export const layer = Layer.effect(
         for (const item of queue.pushes) {
           lines.push(`- ${item.slug}: ${item.ok ? `pushed ${item.branch}` : `push failed — ${item.output}`}`)
         }
-        lines.push("", "Branches were pushed. Nothing was merged into the default branch.")
+        if (queue.finished.length > 0) {
+          lines.push("", "Finished:")
+          for (const item of queue.finished) lines.push(`- ${item.slug}: ${item.note}`)
+        }
+        if (!queue.finished.some((item) => item.merged))
+          lines.push("", "Branches were pushed. Nothing was merged into the default branch.")
       } else {
         lines.push("", "Nothing reached the commit gate, so nothing was pushed.")
       }
@@ -1052,6 +1114,8 @@ export const layer = Layer.effect(
             inbox,
             fleet,
             stopNudge: ladderNudge(record.lastOutcome?.stop ?? "other"),
+            crewMode: record.info.mode === "crew",
+            granted: record.grant !== undefined && record.queue?.push !== false,
           })
           const result = yield* runIteration(record, { promptText: brief, sessionID: changeSessionID })
 
@@ -1065,8 +1129,12 @@ export const layer = Layer.effect(
             continue
           }
 
+          if (result.error && (yield* retryTurn(id, result.iteration))) continue
+          if ((yield* Ref.get(state)).get(id)?.info.status !== "running" && !result.aborted) return undefined
+
           yield* patch(id, (current) => ({
             ...current,
+            turnErrors: 0,
             // What ended this turn, so the next brief can say "do not stop to ask" when it was a
             // question to the user or a wait on a peer (loop-done-handoff / escalate-before-idle).
             lastOutcome: {
@@ -1098,6 +1166,9 @@ export const layer = Layer.effect(
           return result
         }
       })
+
+    /** Turns a change gets to become a mergeable pull request: review, conflicts and checks each take one. */
+    const FinishTurnLimit = 6
 
     const BLOCKED_TOKEN = "<promise>BLOCKED</promise>"
 
@@ -1250,10 +1321,57 @@ export const layer = Layer.effect(
         return Effect.raceFirst(driveQueue(id, held), heartbeat).pipe(Effect.ensuring(release))
       })
 
+    /**
+     * Puts the authority ceiling on the run's session: the whole ceiling, or the one
+     * with the user's publish grant when this repository has one. Safe to repeat; it
+     * replaces the rules it added before instead of stacking them.
+     */
+    const applyCeiling = (id: LoopID) =>
+      Effect.gen(function* () {
+        const record = (yield* Ref.get(state)).get(id)
+        if (!record) return
+        const grant = yield* PublishPolicy.resolveNow(record.info.directory)
+        const sessionID = record.info.sessionID
+        const held = (yield* session.get(sessionID).pipe(Effect.orElseSucceed(() => undefined)))?.permission ?? []
+        const own = record.ceiling ?? []
+        const base = held.slice(0, own.length > 0 ? held.length - own.length : held.length)
+        const ceiling = grant ? grantRules(grant) : QueueDenyRules
+        yield* session.setPermission({ sessionID, permission: [...base, ...ceiling] }).pipe(Effect.ignore)
+        yield* patch(id, (current) => ({ ...current, grant, ceiling }))
+        yield* Effect.logInfo("loop publish authority", { "loop.id": id, grant: grant?.kind ?? "none" })
+      })
+
+    /** Pushes the change's branch, then asks whether its pull request can be merged. */
+    const pushAndFinish = (root: string, change: QueueChange, exec: Exec, options: GateOptions, queue: QueueState) =>
+      Effect.gen(function* () {
+        const head = yield* Effect.promise(() => exec("git rev-parse --abbrev-ref HEAD"))
+        const branch = head.output.trim()
+        const refuse = (output: string) => ({ gate: "finish" as const, passed: false, merged: false, output, note: "" })
+        if (head.code !== 0 || !/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) || branch === "HEAD" || branch === options.defaultBranch)
+          return refuse(`"${branch}" is not a branch this run can publish; commit to a branch that ends in /${change.slug}`)
+        const push = yield* Effect.promise(() => exec(`git push -u origin ${branch}`))
+        const entry = { slug: change.slug, branch, ok: push.code === 0, output: push.output.slice(-2_000) }
+        const earlier = queue.pushes.findIndex((item) => item.slug === change.slug)
+        queue.pushes.splice(earlier === -1 ? queue.pushes.length : earlier, 1, entry)
+        yield* Effect.logInfo("queue push", { "change.slug": change.slug, branch, code: push.code })
+        if (push.code !== 0) return refuse(`git push failed:\n${push.output}`)
+        return yield* Effect.promise(() =>
+          evaluateFinish(exec, {
+            branch,
+            defaultBranch: options.defaultBranch,
+            // Asked at the moment of merging. A policy FILE asks for recorded
+            // evidence this gate does not produce, so it never merges here.
+            mayMerge: () =>
+              Effect.runPromise(PublishPolicy.resolveNow(root)).then(
+                (grant) => grant?.kind === "private",
+              ),
+          }),
+        )
+      })
+
     const driveQueue = (id: LoopID, held: { claim?: Claim.ClaimID }) =>
       Effect.gen(function* () {
         const initial = (yield* Ref.get(state)).get(id)
-        const exec = execIn(yield* gateCwd(initial))
         // Resolve the project so claims can be scoped to it. A missing project
         // degrades gracefully: claims are best-effort and a failed claim does
         // not halt the run.
@@ -1327,8 +1445,6 @@ export const layer = Layer.effect(
               .map(([gate, agent]) => `${gate}→${agent}`)
               .join(", ") || "(none)",
         })
-        const options = yield* gateOptions(exec, initial?.queue?.options)
-
         const running = () =>
           Effect.gen(function* () {
             while (true) {
@@ -1377,11 +1493,15 @@ export const layer = Layer.effect(
           // (design D1/D8): restarts resume, mid-run additions join, and a
           // drained resolution is the only clean ending.
           const resolved = resolveQueue(record.info.directory, queueState.only, refreshedSlugs)
-          const change = cursor(resolved)
-          if (!change) {
+          const picked = cursor(resolved)
+          if (!picked) {
             // Nothing attempted and nothing complete is not a finished
             // backlog — say what is in the way instead of "completing".
-            if (queueState.outcomes.length === 0 && resolved.quarantined.length > 0) {
+            // Unless the rest is claimed by other sessions: then there is work, just
+            // not for this one yet, and the watch below waits for it. A run that is
+            // already watching goes on, also when that work ended up blocked.
+            const waiting = queueState.watch && (refreshedSlugs.size > 0 || watchMs > 0)
+            if (!waiting && queueState.outcomes.length === 0 && resolved.quarantined.length > 0) {
               yield* finishQueue(
                 id,
                 "error",
@@ -1389,7 +1509,7 @@ export const layer = Layer.effect(
               )
               return
             }
-            if (queueState.outcomes.length === 0 && resolved.complete.length === 0) {
+            if (!waiting && queueState.outcomes.length === 0 && resolved.complete.length === 0) {
               yield* finishQueue(id, "error", "nothing to run — no change under openspec/changes has a tasks.md with open tasks")
               return
             }
@@ -1462,7 +1582,7 @@ export const layer = Layer.effect(
           watchMs = 0
           yield* patch(id, (current) => ({
             ...current,
-            info: { ...current.info, currentChange: change.slug, currentGate: "implement", watching: undefined },
+            info: { ...current.info, currentChange: picked.slug, currentGate: "implement", watching: undefined },
           }))
           yield* emit(id)
 
@@ -1471,7 +1591,7 @@ export const layer = Layer.effect(
           const claimResult = yield* crewClaim
             .claim({
               projectID,
-              slug: change.slug,
+              slug: picked.slug,
               holderSession: record.info.sessionID,
               gate: "implement",
             })
@@ -1498,7 +1618,7 @@ export const layer = Layer.effect(
                    targetSessionID: peer.sessionID,
                    fromSessionID: record.info.sessionID,
                    fromName: record.info.sessionID,
-                   text: `I took ${change.slug} (implement)`,
+                   text: `I took ${picked.slug} (implement)`,
                    owned: false,
                    local: () => Effect.void,
                  })
@@ -1546,6 +1666,11 @@ export const layer = Layer.effect(
              }).pipe(Effect.forkIn(scope, { startImmediately: true }), Effect.ignore)
            }
 
+           // Asked again for every change: a forge that was offline when the run
+           // started must not cost the whole night, and a repository made public
+           // must lose its grant.
+           yield* applyCeiling(id)
+
            // Work this change through its gates until it completes, is
            // quarantined, or the loop leaves "running".
            let gate: Gate = "implement"
@@ -1576,16 +1701,37 @@ export const layer = Layer.effect(
 
           const quarantineNow = (why: string, detail: string, byGate?: Gate) =>
             Effect.sync(() => {
-              quarantine(change, { cause: why, detail })
+              quarantine({ ...picked, directory: changeDirectory(record.info.directory, picked.slug) }, { cause: why, detail })
               ending.outcome = "quarantined"
               ending.cause = why
               ending.gate = byGate
               ending.detail = detail
             })
 
+          // HEAD when the gates last passed, so a finish step that changed the work
+          // sends it through them again.
+          let tested = ""
+
           change: while (true) {
             const live = yield* running()
             if (!live) return
+            // Resolved every time: the model creates the worktree during the first turn.
+            const directory = changeDirectory(record.info.directory, picked.slug)
+            const change = {
+              ...picked,
+              directory,
+              tasks: parseTasksMd(
+                readChangeFile(record.info.directory, picked.slug, `openspec/changes/${picked.slug}/tasks.md`) ?? "",
+              ),
+            }
+            const cwd = yield* gateCwd(live, change.slug)
+            const exec = execIn(cwd)
+            const options = yield* gateOptions(
+              changeWorktree(record.info.directory, change.slug) ?? record.info.directory,
+              exec,
+              queueState.options,
+            )
+            const publishes = live.grant !== undefined && queueState.push !== false
 
              if (iterations >= live.info.maxIterations) {
                yield* quarantineNow(
@@ -1720,6 +1866,12 @@ export const layer = Layer.effect(
               case "commit": {
                 const check = yield* Effect.promise(() => evaluateCommit(exec, change, options))
                 if (check.passed) {
+                  failCounts.commit = 0
+                  if (publishes) {
+                    tested = (yield* Effect.promise(() => exec("git rev-parse HEAD"))).output.trim()
+                    gate = "finish"
+                    continue
+                  }
                   ending.outcome = "completed"
                   break change
                 }
@@ -1730,12 +1882,42 @@ export const layer = Layer.effect(
                   yield* finishQueue(id, "cancelled", "cancelled by user")
                   return
                 }
-                const after = yield* Effect.promise(() => evaluateCommit(exec, change, options))
-                if (after.passed) {
+                // The turn may have created the worktree the commit is in, so the
+                // directory is resolved again before judging it.
+                const committed = execIn(yield* gateCwd(live, change.slug))
+                const after = yield* Effect.promise(() => evaluateCommit(committed, change, options))
+                // The top of this gate decides what a passing commit leads to.
+                if (after.passed) continue
+                if (yield* fail("commit", after.output)) { announceBlocker(change.slug, failure!.output); break change }
+                continue
+              }
+              case "finish": {
+                const outcome = yield* pushAndFinish(record.info.directory, change, exec, options, queueState)
+                if (outcome.passed) {
+                  queueState.finished.push({ slug: change.slug, merged: outcome.merged, note: outcome.note })
                   ending.outcome = "completed"
                   break change
                 }
-                if (yield* fail("commit", after.output)) { announceBlocker(change.slug, failure!.output); break change }
+                iterations += 1
+                failCounts.finish = (failCounts.finish ?? 0) + 1
+                if (failCounts.finish > FinishTurnLimit) {
+                  yield* quarantineNow(`finish gate failed ${FinishTurnLimit}x`, outcome.output, "finish")
+                  announceBlocker(change.slug, outcome.output)
+                  break change
+                }
+                const result = yield* queueTurn(id, change, "finish", changeSessionID, { gate: "finish", output: outcome.output })
+                if (!result) return
+                if (result.aborted) {
+                  yield* finishQueue(id, "cancelled", "cancelled by user")
+                  return
+                }
+                if (matchesCompletion(result.output, BLOCKED_TOKEN, "")) {
+                  yield* quarantineNow("model signalled BLOCKED", result.output.slice(-2_000))
+                  announceBlocker(change.slug, "model signalled BLOCKED")
+                  break change
+                }
+                const head = yield* Effect.promise(() => exec("git rev-parse HEAD"))
+                if (head.output.trim() !== tested) gate = "test"
                 continue
               }
             }
@@ -1758,19 +1940,19 @@ export const layer = Layer.effect(
             personas.bindings[ending.gate] === undefined &&
             !queueState.gatesPassed.has(ending.gate)
           if (suspectGate) {
-            yield* Effect.sync(() => unquarantine(change))
+            yield* Effect.sync(() => unquarantine({ ...picked, directory: changeDirectory(record.info.directory, picked.slug) }))
             yield* finishQueue(
               id,
               "error",
               `suspected misconfigured ${ending.gate} gate: it never passed once this run, so ` +
-                `"${change.slug}" was NOT quarantined (its blocker was removed). Check the command ` +
+                `"${picked.slug}" was NOT quarantined (its blocker was removed). Check the command ` +
                 `and its working directory (queueOptions.cwd / --gate-cwd). Verbatim output:\n` +
                 (ending.detail ?? "").slice(-2_000),
             )
             return
           }
           queueState.outcomes.push({
-            slug: change.slug,
+            slug: picked.slug,
             outcome: ending.outcome === "completed" ? "completed" : "quarantined",
             gate,
             iterations,
@@ -1789,7 +1971,7 @@ export const layer = Layer.effect(
           // Announce the handoff to other live crew members (task 3.4).
           if (record.info.mode === "crew") {
             const reason = ending.outcome === "completed" ? "completed" : `quarantined: ${ending.cause ?? "unknown"}`
-            announceHandoff(change.slug, reason)
+            announceHandoff(picked.slug, reason)
           }
           // Push the completed change's branch. The commit gate has already
           // established that a commit exists, that it touches this change, that
@@ -1802,12 +1984,14 @@ export const layer = Layer.effect(
           // point. An unattended agent that can push anything it likes is a
           // different risk from a harness that pushes one branch it verified,
           // after gates it verified, and reports exactly what it did.
-          if (ending.outcome === "completed" && queueState.push !== false) {
+          const exec = execIn(yield* gateCwd(record, picked.slug))
+          const options = yield* gateOptions(record.info.directory, exec, queueState.options)
+          if (ending.outcome === "completed" && queueState.push !== false && !queueState.finished.some((item) => item.slug === picked.slug)) {
             const head = yield* Effect.promise(() => exec("git rev-parse --abbrev-ref HEAD"))
             const branch = head.output.trim()
             if (head.code !== 0 || branch === "" || branch === "HEAD") {
               queueState.pushes.push({
-                slug: change.slug,
+                slug: picked.slug,
                 branch,
                 ok: false,
                 output: `could not determine the current branch: ${head.output.slice(-500)}`,
@@ -1816,7 +2000,7 @@ export const layer = Layer.effect(
               // Unreachable if the commit gate did its job; kept because this
               // is the one check whose failure is unrecoverable.
               queueState.pushes.push({
-                slug: change.slug,
+                slug: picked.slug,
                 branch,
                 ok: false,
                 output: `refused to push the default branch "${branch}"`,
@@ -1824,12 +2008,12 @@ export const layer = Layer.effect(
             } else {
               const push = yield* Effect.promise(() => exec(`git push -u origin ${branch}`))
               queueState.pushes.push({
-                slug: change.slug,
+                slug: picked.slug,
                 branch,
                 ok: push.code === 0,
                 output: push.output.slice(-2_000),
               })
-              yield* Effect.logInfo("queue push", { "change.slug": change.slug, branch, code: push.code })
+              yield* Effect.logInfo("queue push", { "change.slug": picked.slug, branch, code: push.code })
             }
           }
 
@@ -1838,17 +2022,17 @@ export const layer = Layer.effect(
           // it wrote outward. A sync failure never changes the change's
           // outcome: the work is done and committed either way.
           if (ending.outcome === "completed" && queueState.sync) {
-            const dry = yield* Effect.promise(() => exec(`specsync -change ${change.slug} -dry-run`))
+            const dry = yield* Effect.promise(() => exec(`specsync -change ${picked.slug} -dry-run`))
             yield* Effect.logInfo("queue sync dry run", {
-              "change.slug": change.slug,
+              "change.slug": picked.slug,
               code: dry.code,
               output: dry.output.slice(-2_000),
             })
             if (dry.code === 0) {
-              const real = yield* Effect.promise(() => exec(`specsync -change ${change.slug}`))
-              queueState.syncs.push({ slug: change.slug, ok: real.code === 0, output: real.output.slice(-2_000) })
+              const real = yield* Effect.promise(() => exec(`specsync -change ${picked.slug}`))
+              queueState.syncs.push({ slug: picked.slug, ok: real.code === 0, output: real.output.slice(-2_000) })
             } else {
-              queueState.syncs.push({ slug: change.slug, ok: false, output: `dry run failed:\n${dry.output}` })
+              queueState.syncs.push({ slug: picked.slug, ok: false, output: `dry run failed:\n${dry.output}` })
             }
           }
           if (ending.outcome === "quarantined") {
@@ -1875,15 +2059,20 @@ export const layer = Layer.effect(
     // loop-eternal-by-default: default queue state for a prompt-mode loop
     // transitioning into queue continuation on completion. Mirrors the
     // defaults `create` applies to a loop started directly in queue mode.
-    const defaultQueueState = (): QueueState => ({
+    const defaultQueueState = (guidance: string): QueueState => ({
       only: undefined,
-      guidance: undefined,
+      guidance,
+      // A loop that moves on to the backlog keeps looking for work. Sessions share
+      // the backlog, so "nothing left for me" is often only true until the next
+      // change is planned or released.
+      watch: true,
       sync: false,
       gatesPassed: new Set<Gate>(),
       options: undefined,
       push: true,
       syncs: [],
       pushes: [],
+      finished: [],
       outcomes: [],
       consecutiveQuarantines: 0,
       anyGatePassed: false,
@@ -2295,16 +2484,12 @@ export const layer = Layer.effect(
 
         yield* patch(id, (current) => ({
           ...current,
-          queue: defaultQueueState(),
+          queue: defaultQueueState(record.info.prompt),
           info: { ...current.info, status: "running", mode: "crew", finishedAt: undefined },
         }))
         yield* emit(id)
 
-        // A scoped prompt-mode run is already fenced; do not append the ceiling twice.
-        const alreadyFenced = QueueAuthority.deniesPush(priorPermission)
-        yield* session
-          .setPermission({ sessionID, permission: alreadyFenced ? priorPermission : [...priorPermission, ...QueueDenyRules] })
-          .pipe(Effect.ignore)
+        yield* applyCeiling(id)
         yield* runQueue(id).pipe(
           Effect.ensuring(session.setPermission({ sessionID, permission: priorPermission }).pipe(Effect.ignore)),
         )
@@ -2393,6 +2578,7 @@ export const layer = Layer.effect(
                     options: input.queueOptions,
                     syncs: [],
                     pushes: [],
+                    finished: [],
                     outcomes: [],
                     consecutiveIdle: 0,
                     consecutiveQuarantines: 0,
@@ -2436,9 +2622,7 @@ export const layer = Layer.effect(
           ? ((yield* session.get(sessionID).pipe(Effect.orElseSucceed(() => undefined)))?.permission ?? [])
           : []
         if (fenced) {
-          yield* session
-            .setPermission({ sessionID, permission: [...priorPermission, ...QueueDenyRules] })
-            .pipe(Effect.ignore)
+          yield* applyCeiling(id)
         }
 
         const driver = isQueueMode(mode) ? runQueue(id) : mode === "auto" ? runAuto(id) : runPromptThenMaybeQueue(id)
