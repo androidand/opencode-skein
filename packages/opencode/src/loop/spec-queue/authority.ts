@@ -125,13 +125,16 @@ export function grantRules(grant: PublishPolicy.Grant): PermissionV1.Ruleset {
   ]
 }
 
+// A tab or an escaped line break starts a new word for the shell, but the name and
+// flag checks in grantRules look for a space.
+//
 // Refspecs, full ref names, and anything the shell expands or unquotes before git
 // sees it: the name checks in grantRules could not recognise the default branch.
 //
 // RESIDUAL: a backslash inside a name (`ma\in`) is not caught, because Wildcard
 // reads it as "/". Like a script that pushes, that is deliberate evasion, which a
 // pattern cannot stop.
-const UnreadableRefs = [":", "+", "@", "refs/", "heads/", '"', "'", "`", "$", "{", "["]
+const UnreadableRefs = ["\t", "\n", ":", "+", "@", "refs/", "heads/", '"', "'", "`", "$", "{", "["]
 
 /**
  * True when a ruleset carries the ceiling: this session is an unattended run,

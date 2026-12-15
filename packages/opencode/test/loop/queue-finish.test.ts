@@ -111,6 +111,13 @@ describe("what the grant allows", async () => {
         `${git} push origin $(cat branch)`,
         `${git} push origin tag v1`,
         `${git} push -u origin feat/x --force`,
+        // The shell separates words at a tab and joins an escaped line break.
+        `${git} push origin feat/x\tmain`,
+        `${git} push origin feat/x\tHEAD`,
+        `${git} push origin feat/x\t--force`,
+        `${git} push -u origin feat/x\t-f`,
+        `${git} push origin feat/x\t--delete\tfeat/y`,
+        `${git} push origin feat/x \\\nmain`,
         `${git} tag v1`,
         `${git} remote add x y`,
       ])
