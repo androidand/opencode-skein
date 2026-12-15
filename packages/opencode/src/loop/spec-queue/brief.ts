@@ -9,7 +9,7 @@ import { readChangeFile } from "./branch-read"
 import type { QueueChange } from "./queue"
 import type { InboxEntry } from "../loop"
 
-export type Gate = "implement" | "test" | "verify" | "commit"
+export type Gate = "implement" | "test" | "verify" | "commit" | "finish"
 
 /** A local inference host, as `LocalPlacement.hostCapacity` reports it. */
 export interface FleetHost {
@@ -93,6 +93,8 @@ export interface BriefInput {
    fleet?: FleetJoin
    /** True when this is a crew-mode run; the brief includes the crew charter. */
    crewMode?: boolean
+  /** True when the user's publish grant applies: the change ends as a pull request, not as a local branch. */
+  granted?: boolean
 }
 
 // A change's documents are inlined because each iteration runs in a fresh child
@@ -265,7 +267,54 @@ const GATE_INSTRUCTIONS: Record<Gate, string> = {
     "You are in the COMMIT gate. Commit the change's work to a non-default branch",
     "named loop/<change-slug>. Never commit to the default branch and never push.",
   ].join(" "),
+  finish: "You are in the FINISH gate. The change is committed; the run takes it from here.",
 }
+
+/**
+ * The same gates when the user has granted publishing here. The ungranted text
+ * forbids pushing, and a model that has read that reports it as a blocker and waits.
+ */
+const grantedInstructions = (gate: Gate, slug: string): string => {
+  if (gate === "implement")
+    return [
+      "You are in the IMPLEMENT gate. Work in this change's own worktree: create or",
+      `resume it with \`wt start ${slug}\` (or \`git worktree add\` on a new branch that ends`,
+      `in /${slug}). Read the proposal and fix the plan first if it is wrong. Where a test is`,
+      "possible, write it first and see it fail, then make it pass. Check the task off in",
+      "tasks.md with a short note of what you verified, and commit each finished slice.",
+      "You may push this branch after each slice that is tested:",
+      "`git push -u origin <branch>`.",
+    ].join("\n")
+  if (gate === "commit")
+    return [
+      "You are in the COMMIT gate. Commit the change's work, naming each path, to the",
+      `change's own branch, which ends in /${slug}. Never commit to the default branch.`,
+      "You may push the branch.",
+    ].join("\n")
+  if (gate === "finish")
+    return [
+      "You are in the FINISH gate. The work is committed and tested. Finish it:",
+      "",
+      "1. Read the whole diff against the default branch as a reviewer who did not write",
+      "   it. Fix what you find, commit and push.",
+      "2. If another session is listed below, send it one message that asks for a review:",
+      "   the branch, the worktree, what changed, what you ran. Send it once and go on; use",
+      "   an answer if one has arrived.",
+      "3. Open the pull request, or update it: `wt pr open`, or `gh pr create --body-file",
+      "   <file>`. Say what changed and what you ran. Add one line that starts with",
+      '   "Review:" and says who reviewed it and what was checked. Write only what happened.',
+      "",
+      "Do not merge it yourself. The run merges a low-risk change when its checks pass, and",
+      "leaves a high-risk one for the user.",
+    ].join("\n")
+  return GATE_INSTRUCTIONS[gate]
+}
+
+const UNATTENDED = [
+  "Nobody is watching this run, so a question stops the work. Decide what is easy to",
+  "undo yourself and write the decision in the change. If one task cannot be done, say",
+  "why in tasks.md and do the next one.",
+].join("\n")
 
 /** The crew charter: stated at the top of every crew-mode brief. */
 const CREW_CHARTER = [
@@ -302,7 +351,9 @@ export function buildBrief(input: BriefInput): string {
     [
       `You are working the openspec change "${change.slug}" as part of an unattended queue run.`,
       `The change lives at ${change.directory}.`,
-      GATE_INSTRUCTIONS[input.gate],
+      input.granted ? grantedInstructions(input.gate, change.slug) : GATE_INSTRUCTIONS[input.gate],
+      "",
+      UNATTENDED,
     ].join("\n"),
   )
 

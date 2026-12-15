@@ -36,10 +36,11 @@ export type ChangeRelPath = string
  *
  * A worktree matches when its branch is exactly the slug or ends in
  * `/<slug>`, so no prefix has to be known. An exact match wins over a prefixed
- * one. Detached worktrees are skipped: they hold no branch.
+ * one, and both win over a branch that puts an issue number first
+ * (`feat/12-<slug>`). Detached worktrees are skipped: they hold no branch.
  */
 export function changeWorktrees(root: string): Map<string, string> {
-  const candidates = new Map<string, { worktree: string; exact: boolean }>()
+  const candidates = new Map<string, { worktree: string; rank: number }>()
   const git = trySpawn(root, ["worktree", "list", "--porcelain"])
   if (!git || git.exitCode !== 0) return new Map()
 
@@ -51,9 +52,13 @@ export function changeWorktrees(root: string): Map<string, string> {
     const segments = branch.replace(/^refs\/heads\//, "").split("/")
     const slug = segments[segments.length - 1]
     if (!slug) return
-    const exact = segments.length === 1
-    const held = candidates.get(slug)
-    if (!held || (exact && !held.exact)) candidates.set(slug, { worktree, exact })
+    const offer = (name: string, rank: number) => {
+      const held = candidates.get(name)
+      if (!held || rank > held.rank) candidates.set(name, { worktree, rank })
+    }
+    offer(slug, segments.length === 1 ? 2 : 1)
+    const numbered = slug.match(/^\d+-(.+)$/)?.[1]
+    if (numbered) offer(numbered, 0)
   }
 
   for (const line of git.stdout.split("\n")) {

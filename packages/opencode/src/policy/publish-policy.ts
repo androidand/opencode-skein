@@ -594,6 +594,78 @@ export const loadNow = Effect.fnUntraced(function* (directory: string) {
   return loaded.status === "granted" ? loaded.policy : undefined
 })
 
+export interface Grant {
+  /** Where the authority comes from: a policy file, or the forge confirming a personal private repository. */
+  readonly kind: "file" | "private"
+  readonly policy: Policy
+  readonly defaultBranch: string
+}
+
+export interface ResolveDeps extends LoadDeps {
+  /** True when the repository is private, not an organization's, and administered by the user. */
+  readonly ownedPrivately: (repo: string) => Effect.Effect<boolean, unknown>
+}
+
+/**
+ * The publish authority for a repository, or undefined.
+ *
+ * A policy file decides when there is one. Only an ABSENT file reaches the private
+ * default: a file that exists and is refused grants nothing, so a typo in it cannot
+ * widen authority. Everything that cannot be confirmed is no grant.
+ */
+export const resolve = Effect.fn("PublishPolicy.resolve")(function* (input: { directory: string; deps: ResolveDeps }) {
+  const loaded = yield* load(input).pipe(Effect.orElseSucceed(() => undefined))
+  if (!loaded) return undefined
+  if (loaded.status === "granted")
+    return { kind: "file", policy: loaded.policy, defaultBranch: loaded.defaultBranch } satisfies Grant as Grant
+  if (loaded.reason !== Reason.absent) return undefined
+
+  const url = yield* input.deps.remoteUrl("origin").pipe(Effect.orElseSucceed(() => undefined))
+  const repo = repoOf(url)
+  // `gh` is asked about github.com, so an equal name on another host is not an answer.
+  if (!repo || !/^(git@|ssh:\/\/git@|https:\/\/)github\.com[:/]/.test(url!.trim())) return undefined
+  const defaultBranch = yield* input.deps.defaultBranch.pipe(Effect.orElseSucceed(() => undefined))
+  if (!defaultBranch) return undefined
+  const owned = yield* input.deps.ownedPrivately(repo).pipe(Effect.orElseSucceed(() => false))
+  if (!owned) return undefined
+  return {
+    kind: "private",
+    defaultBranch,
+    policy: {
+      version: 1,
+      repo,
+      visibility: "private",
+      commit: { branches: ["*"] },
+      push: { remotes: ["origin"], branches: ["*"] },
+      merge: { into: [defaultBranch], method: "squash", requires: ["gates", "review", "ci"], by: ["driver"] },
+    },
+  } satisfies Grant as Grant
+})
+
+/** `resolve` against the real repository and forge. An offline forge is no grant, not a hang. */
+export const resolveNow = (directory: string) =>
+  resolve({
+    directory,
+    deps: {
+      ...systemDeps({ directory }),
+      ownedPrivately: (repo) =>
+        Effect.promise(() =>
+          Process.text(["gh", "repo", "view", repo, "--json", "visibility,isInOrganization,viewerPermission"], {
+            nothrow: true,
+          }),
+        ).pipe(
+          Effect.map((out) => {
+            if (out.code !== 0) return false
+            const info: { visibility?: string; isInOrganization?: boolean; viewerPermission?: string } = JSON.parse(out.text)
+            return info.visibility === "PRIVATE" && info.isInOrganization === false && info.viewerPermission === "ADMIN"
+          }),
+        ),
+    },
+  }).pipe(
+    Effect.timeoutOrElse({ duration: "15 seconds", orElse: () => Effect.succeed(undefined) }),
+    Effect.catchCause(() => Effect.succeed(undefined)),
+  )
+
 /** Drops the cached entry for a directory. Exists for tests and for an explicit reload. */
 export function invalidate(directory: string) {
   cache.delete(directory)

@@ -8,6 +8,7 @@ import { Agent } from "../../src/agent/agent"
 import { Truncate } from "@/tool/truncate"
 import { testEffect } from "../lib/effect"
 import { EventV2Bridge } from "../../src/event-v2-bridge"
+import { Unattended } from "../../src/session/unattended"
 
 const ctx = {
   sessionID: SessionID.make("ses_test-session"),
@@ -42,6 +43,31 @@ const pending = Effect.fn("QuestionToolTest.pending")(function* (question: Quest
 })
 
 describe("tool.question", () => {
+  const ask = [{ question: "Which?", header: "Which", options: [{ label: "A", description: "a" }] }]
+
+  it.instance("an unattended session is told to decide instead of waiting forever", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionID.make("ses_unattended-question")
+      Unattended.mark(sessionID)
+      yield* Effect.addFinalizer(() => Effect.sync(() => Unattended.unmark(sessionID)))
+      const tool = yield* (yield* QuestionTool).init()
+      const result = yield* tool.execute({ questions: ask }, { ...ctx, sessionID }).pipe(Effect.timeout("2 seconds"))
+      expect(result.output).toContain("nobody will answer")
+    }),
+  )
+
+  it.instance("a session whose user is watching (off) is still asked", () =>
+    Effect.gen(function* () {
+      const sessionID = SessionID.make("ses_watched-question")
+      Unattended.mark(sessionID, { mode: "off", extraAllow: [] })
+      yield* Effect.addFinalizer(() => Effect.sync(() => Unattended.unmark(sessionID)))
+      const question = yield* Question.Service
+      const tool = yield* (yield* QuestionTool).init()
+      yield* tool.execute({ questions: ask }, { ...ctx, sessionID }).pipe(Effect.forkScoped)
+      expect((yield* pending(question)).sessionID).toBe(sessionID)
+    }),
+  )
+
   it.instance("should successfully execute with valid question parameters", () =>
     Effect.gen(function* () {
       const question = yield* Question.Service
