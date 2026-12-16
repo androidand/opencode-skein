@@ -272,7 +272,7 @@
     "packages/tui/src/local/model-fit.ts",
     "packages/tui/src/theme/assets/knight-rider.json",
     "packages/tui/src/theme/assets/pip-boy.json",
-    "packages/tui/test/component/dialog-model.test.ts",
+    "packages/tui/test/component/dialog-model.test.ts", "packages/tui/test/component/dialog-model-grouping.test.tsx",
     "packages/tui/test/loop-command-match.test.ts",
     "packages/tui/test/model-fit.test.ts",
     "packages/tui/test/ui/dialog-model-fit.test.ts",
