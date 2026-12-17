@@ -122,7 +122,7 @@ export function DialogModel(props: { providerID?: string }) {
             key: item,
             value: { providerID: provider.id, modelID: model.id },
             title: model.name ?? item.modelID,
-            description: provider.name + (fit ? ` · ${cannotFit ? "⚠ " : ""}${fit}` : undefined),
+            description: provider.name + (fit ? ` · ${cannotFit ? "⚠ " : ""}${fit}` : ""),
             category,
             provenance: provider.name,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
@@ -186,22 +186,6 @@ export function DialogModel(props: { providerID?: string }) {
                 onSelect(provider.id, model)
               },
             }
-          }),
-          filter((option) => {
-            if (!showSections) return true
-            if (
-              favorites.some(
-                (item) => item.providerID === option.value.providerID && item.modelID === option.value.modelID,
-              )
-            )
-              return false
-            if (
-              recents.some(
-                (item) => item.providerID === option.value.providerID && item.modelID === option.value.modelID,
-              )
-            )
-              return false
-            return true
           }),
           (options) => sortModelOptions(options, props.providerID !== undefined),
         )
