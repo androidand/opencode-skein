@@ -183,6 +183,7 @@
     "packages/opencode/test/local/model-gallery-manage.test.ts",
     "packages/opencode/test/local/model-gallery-ranking.test.ts",
     "packages/opencode/test/local/placement-policy.test.ts",
+    "packages/opencode/test/local/placement-live-state.test.ts",
     "packages/opencode/test/local/placement.test.ts",
     "packages/opencode/test/local/skein-independence.test.ts",
     "packages/opencode/test/local/sync-managed.test.ts",
@@ -333,6 +334,11 @@
     ]
   },
   "patched": [
+    {
+      "file": "packages/opencode/src/session/retry.ts",
+      "marker": "timed out waiting for a busy model",
+      "note": "local-llm: a model that cannot start, or a host busy with another model, is not retried."
+    },
     {
       "file": "packages/app/src/components/settings-v2/models.tsx",
       "marker": "SettingsModelsDiscoverV2",

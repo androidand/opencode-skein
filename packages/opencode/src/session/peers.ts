@@ -257,6 +257,7 @@ export interface FleetHost {
   free: number
   reserved: number
   loadedModel?: string
+  unavailable?: string
 }
 
 /**
@@ -292,8 +293,11 @@ export function describeFleet(peers: readonly Peer[], hosts: readonly FleetHost[
     else holders.set(peer.provider, [peer])
   }
 
+  const busyHolder = (providerID: string) => (holders.get(providerID) ?? []).find((peer) => peer.status !== "idle")
   const lines = hosts.map((host) => {
     if (!host.reachable) return `- ${host.providerID}: unreachable`
+    const holder = busyHolder(host.providerID)
+    const why = holder ? `held by "${holder.title}"` : host.unavailable
     const slots =
       host.slotsTotal !== undefined
         ? `${host.free}/${host.slotsTotal} slot${host.slotsTotal === 1 ? "" : "s"} free`
@@ -305,11 +309,13 @@ export function describeFleet(peers: readonly Peer[], hosts: readonly FleetHost[
     const on = holders.get(host.providerID) ?? []
     const who =
       on.length === 0 ? "" : ` — bound here: ${on.map((peer) => `${peer.sessionID} ("${peer.title}")`).join(", ")}`
-    return `- ${host.providerID}: ${slots}${held}${loaded}${who}`
+    return why
+      ? `- ${host.providerID}: ${slots}, UNAVAILABLE for subagents (${why})${held}${loaded}${who}`
+      : `- ${host.providerID}: ${slots}${held}${loaded}${who}`
   })
 
   const warm = peers.filter((peer) => peer.provider && holders.has(peer.provider)).length
-  const freeHosts = hosts.filter((host) => host.reachable && host.free > 0).length
+  const freeHosts = hosts.filter((host) => host.reachable && host.free > 0 && !busyHolder(host.providerID)).length
   const note =
     warm > 0 && freeHosts === 0
       ? "Every reachable host is occupied. A new subagent would queue behind one of these; a message to the session already on that host costs nothing extra."

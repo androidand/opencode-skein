@@ -3,7 +3,7 @@ import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Database } from "@opencode-ai/core/database/database"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { SessionProjector } from "@opencode-ai/core/session/projector"
-import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Deferred, Effect, Exit, Fiber, Layer, Cause } from "effect"
 import { Agent } from "../../src/agent/agent"
 import { BackgroundJob } from "@/background/job"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -215,6 +215,54 @@ describe("tool.task", () => {
       },
     },
   )
+
+  const outcomes: [string, (input: SessionPrompt.PromptInput) => SessionV1.WithParts, string][] = [
+    [
+      "a provider error",
+      (input) => {
+        const message = reply(input, "")
+        return {
+          ...message,
+          info: {
+            ...message.info,
+            error: new SessionV1.APIError({ message: "Service Unavailable: host is busy", isRetryable: false }).toObject(),
+          } as SessionV1.WithParts["info"],
+        }
+      },
+      "Service Unavailable: host is busy",
+    ],
+    ["no text and no tool calls", (input) => reply(input, ""), "returned nothing"],
+  ]
+  for (const [name, respond, expected] of outcomes) {
+    it.instance(`a sub-agent that ends with ${name} is a failure, not completed`, () =>
+      Effect.gen(function* () {
+        const { chat, assistant } = yield* seed()
+        const tool = yield* TaskTool
+        const def = yield* tool.init()
+        const promptOps: TaskPromptOps = { ...stubOps(), prompt: (input) => Effect.sync(() => respond(input)) }
+
+        const exit = yield* def
+          .execute(
+            { description: "commit", prompt: "run the commit", subagent_type: "general" },
+            {
+              sessionID: chat.id,
+              messageID: assistant.id,
+              agent: "build",
+              abort: new AbortController().signal,
+              extra: { promptOps },
+              messages: [],
+              metadata: () => Effect.void,
+              ask: () => Effect.void,
+            },
+          )
+          .pipe(Effect.exit)
+
+        expect(Exit.isFailure(exit)).toBe(true)
+        expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain(expected)
+        expect(String(Exit.isFailure(exit) ? Cause.squash(exit.cause) : "")).toContain(`${ref.providerID}/${ref.modelID}`)
+      }),
+    )
+  }
 
   it.instance("execute resumes an existing task session from task_id", () =>
     Effect.gen(function* () {

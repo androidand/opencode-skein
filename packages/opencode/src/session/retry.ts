@@ -85,6 +85,12 @@ export function retryable(error: Err, provider: string) {
   // context overflow errors should not be retried
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
   if (SessionV1.APIError.isInstance(error)) {
+    // The model server could not start. Asking again starts it again and fails
+    // again; only a change on the host fixes it.
+    // Likewise a host that is busy with a different model: it will not free up
+    // on a backoff schedule, and the message already names what is in the way.
+    const said = `${error.data.message} ${error.data.responseBody ?? ""}`
+    if (said.includes("last start attempt failed") || said.includes("timed out waiting for a busy model")) return undefined
     const status = error.data.statusCode
     // 5xx errors are transient server failures and should always be retried,
     // even when the provider SDK doesn't explicitly mark them as retryable.

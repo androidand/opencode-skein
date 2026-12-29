@@ -81,7 +81,7 @@ describe("placement result serializability", () => {
 describe("bestModel context-adequacy filter", () => {
   const requiredCtx = 9_000
 
-  test("excludes a tiny-ctx model even when it is resident, perfect-fit, and fastest (the gpuhost5 bias)", () => {
+  test("a resident model with too little context is skipped, not swapped out (the gpuhost5 bias)", () => {
     // tiny: everything the old scorer rewarded — resident, perfect VRAM fit,
     // fastest — but max_safe_ctx 0. big: merely 'good' and slower, but usable.
     const p = probe(
@@ -91,8 +91,7 @@ describe("bestModel context-adequacy filter", () => {
       ],
       "tiny",
     )
-    const result = bestModel({ probe: p, info: info("tiny", "big"), parentModelID: "cloud", requiredCtx })
-    expect(result?.modelID as string | undefined).toBe("big")
+    expect(bestModel({ probe: p, info: info("tiny", "big"), parentModelID: "cloud", requiredCtx })).toBeNull()
   })
 
   test("returns null when no model's usable context fits the prompt", () => {
@@ -104,7 +103,7 @@ describe("bestModel context-adequacy filter", () => {
   })
 
   test("selects an adequate model when one exists", () => {
-    const p = probe([fitModel("big", { fit_level: "tight", max_safe_ctx: 32_768 })])
+    const p = probe([fitModel("big", { fit_level: "tight", max_safe_ctx: 32_768 })], "big")
     expect(bestModel({ probe: p, info: info("big"), parentModelID: "cloud", requiredCtx })?.modelID as string).toBe(
       "big",
     )
@@ -126,14 +125,6 @@ describe("bestModel scoring tiers: loaded > host default > parent's model > any"
     expect(result?.modelID as string | undefined).toBe("resident")
   })
 
-  test("with nothing resident, the parent's model is preferred over a better fit", () => {
-    const p = probe([
-      fitModel("parentm", { fit_level: "good", max_safe_ctx: 32_768 }),
-      fitModel("other", { fit_level: "perfect", max_safe_ctx: 32_768 }),
-    ])
-    const result = bestModel({ probe: p, info: info("parentm", "other"), parentModelID: "parentm", requiredCtx })
-    expect(result?.modelID as string | undefined).toBe("parentm")
-  })
 
   test("a resident model beats a model that would need a fresh load, tool-capable or not", () => {
     // No allowlist anymore — every registered, tool-capable model is eligible.
@@ -149,7 +140,7 @@ describe("bestModel scoring tiers: loaded > host default > parent's model > any"
     expect(result?.modelID as string | undefined).toBe("resident")
   })
 
-  test("with nothing resident, the host's own default model is preferred over a better fit", () => {
+  test("with nothing resident, only a named host loads, and only its default", () => {
     const p = probe(
       [
         fitModel("default", { fit_level: "good", max_safe_ctx: 32_768, est_tokens_per_sec: 20 }),
@@ -158,22 +149,12 @@ describe("bestModel scoring tiers: loaded > host default > parent's model > any"
       undefined,
       "default",
     )
-    const result = bestModel({ probe: p, info: info("default", "other"), parentModelID: "cloud", requiredCtx })
-    expect(result?.modelID as string | undefined).toBe("default")
+    const models = info("default", "other")
+    expect(bestModel({ probe: p, info: models, parentModelID: "other", requiredCtx })).toBeNull()
+    const named = bestModel({ probe: p, info: models, parentModelID: "other", requiredCtx, named: true })
+    expect(named?.modelID as string | undefined).toBe("default")
   })
 
-  test("the host's default model outranks the parent's own model", () => {
-    const p = probe(
-      [
-        fitModel("default", { fit_level: "good", max_safe_ctx: 32_768 }),
-        fitModel("parentm", { fit_level: "good", max_safe_ctx: 32_768 }),
-      ],
-      undefined,
-      "default",
-    )
-    const result = bestModel({ probe: p, info: info("default", "parentm"), parentModelID: "parentm", requiredCtx })
-    expect(result?.modelID as string | undefined).toBe("default")
-  })
 
   test("residency still outranks the host's own default model", () => {
     const p = probe(
@@ -239,7 +220,7 @@ describe("bestModel host-paced placement (hybrid GPU + system RAM)", () => {
   // cpu-bound-hybrid one at 0.81 tok/s. Both report ready, and the hybrid
   // model scored fit_level "tight" — so residency alone used to hand a
   // subagent the ~90x slower model.
-  test("a resident host-paced model loses to a non-resident GPU model", () => {
+  test("a resident host-paced model is used rather than swapped for a GPU model", () => {
     const p = probe(
       [
         fitModel("hybrid", {
@@ -253,19 +234,22 @@ describe("bestModel host-paced placement (hybrid GPU + system RAM)", () => {
       "hybrid", // the slow one is the resident one
     )
     const result = bestModel({ probe: p, info: info("hybrid", "gpu"), parentModelID: "cloud", requiredCtx })
-    expect(result?.modelID as string | undefined).toBe("gpu")
+    expect(result?.modelID as string | undefined).toBe("hybrid")
   })
 
   // Degrade preference, not availability: a model that only runs hybrid is
   // the only way to run that model at all.
   test("a host-paced model is still chosen when it is the only candidate", () => {
-    const p = probe([
-      fitModel("hybrid", {
-        fit_level: "tight",
-        max_safe_ctx: 26_050,
-        placement: { mode: "hybrid", perf_class: "cpu-bound-hybrid" },
-      }),
-    ])
+    const p = probe(
+      [
+        fitModel("hybrid", {
+          fit_level: "tight",
+          max_safe_ctx: 26_050,
+          placement: { mode: "hybrid", perf_class: "cpu-bound-hybrid" },
+        }),
+      ],
+      "hybrid",
+    )
     const result = bestModel({ probe: p, info: info("hybrid"), parentModelID: "cloud", requiredCtx })
     expect(result?.modelID as string | undefined).toBe("hybrid")
   })
@@ -282,6 +266,7 @@ describe("bestModel host-paced placement (hybrid GPU + system RAM)", () => {
       }),
       fitModel("plain", { fit_level: "good", max_safe_ctx: 32_768, est_tokens_per_sec: 10 }),
     ])
+    p.health = { models: { fast: { state: "ready" }, plain: { state: "ready" } } }
     const result = bestModel({ probe: p, info: info("fast", "plain"), parentModelID: "cloud", requiredCtx })
     expect(result?.modelID as string | undefined).toBe("fast")
   })
@@ -371,7 +356,7 @@ describe("pick() returns candidate scores for explainability", () => {
 
   test("placed outcome lists every eligible candidate with a score", async () => {
     const good = mockHost("good", { loaded: "big" })
-    const slow = mockHost("slow", {})
+    const slow = mockHost("slow", { loaded: "big" })
     const parent = mockHost("parent", {})
     const providers = { parent, good, slow } as unknown as Record<string, Provider.Info>
     const result = await pick({
@@ -384,10 +369,11 @@ describe("pick() returns candidate scores for explainability", () => {
     expect(result.candidates).toHaveLength(2)
     expect(result.candidates.every((c) => c.eligible && typeof c.score === "number")).toBe(true)
     const scores = result.candidates.map((c) => c.score)
-    // The resident, perfect-fit host outranks the plain good-fit one.
+    // Both are scored; identical hosts differ only by the recent-placement penalty.
     const goodEntry = result.candidates.find((c) => c.providerID === "good")
     const slowEntry = result.candidates.find((c) => c.providerID === "slow")
-    expect(goodEntry!.score!).toBeGreaterThan(slowEntry!.score!)
+    expect(goodEntry).toBeDefined()
+    expect(slowEntry).toBeDefined()
   })
 
   test("a host filtered for no free slot is recorded as ineligible without a score", async () => {
