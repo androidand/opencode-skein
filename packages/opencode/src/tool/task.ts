@@ -91,7 +91,7 @@ const BaseParameterFields = {
   command: Schema.optional(Schema.String).annotate({ description: "The command that triggered this task" }),
   provider: Schema.optional(Schema.String).annotate({
     description:
-      'Local provider (host) to run this subagent on, e.g. "gpuhost1" or "gpuhost4". Use when the user names a host; copy the name exactly. Omit to auto-place on an idle host.',
+      'Local provider (host) to run this subagent on, e.g. "gpuhost1" or "gpuhost4". Use when the user names a host; copy the name exactly. A busy host fails at once. Omit to auto-place on a host that is free and already has a model loaded.',
   }),
 }
 
@@ -284,6 +284,34 @@ export const TaskTool = Tool.define(
       // attempting even from a cloud parent — see LocalPlacement.pick. The
       // kill-switch and an explicit host argument both still win.
       const rolePlacement = next.placement && next.placement !== "inherit" ? next.placement : undefined
+      // Hosts other running sessions are on. Between their turns such a host
+      // reads idle, so the host's own telemetry is not enough.
+      const statuses = sessionStatus ? yield* sessionStatus.list() : new Map()
+      const foreign = yield* Effect.promise(() => foreignRoster())
+      const heldHosts = (all: Effect.Success<ReturnType<typeof sessions.list>>) =>
+        new Map(
+          resolveMessageTargets({
+            sessions: foreign.merge(
+              all.map((item) => ({
+                id: item.id,
+                parentID: item.parentID,
+                directory: item.directory,
+                title: item.title,
+                agent: item.agent,
+                model: item.model ? { providerID: item.model.providerID, id: item.model.id } : undefined,
+                updatedAt: item.time.updated,
+              })),
+            ),
+            statuses,
+            pendingPermission: new Set(),
+            loops: [],
+            callerID: ctx.sessionID,
+            foreign: foreign.statuses,
+            now: Date.now(),
+          }).flatMap((peer) =>
+            peer.provider && peer.status !== "idle" ? [[peer.provider, peer.title] as const] : [],
+          ),
+        )
       const outcome =
         !provider || next.model || session || (cfg.experimental?.local_subagent_placement === false && !params.provider)
           ? null
@@ -293,6 +321,7 @@ export const TaskTool = Tool.define(
                   Effect.flatMap((providers) =>
                     Effect.promise(() =>
                       LocalPlacement.pick({
+                        held: heldHosts(all),
                         parent: inherited,
                         providers,
                         promptText: params.prompt,
@@ -347,17 +376,24 @@ export const TaskTool = Tool.define(
       // silently placing elsewhere (or inheriting) would do the opposite of
       // what the user asked for.
       if (params.provider && !placed && !next.model && !session) {
-        const known = provider
-          ? Object.values(yield* provider.list())
-              .filter((info) => LocalPlacement.baseURLOf(info))
-              .map((info) => info.id)
-          : []
+        const providers = provider ? yield* provider.list() : {}
+        const hosts = yield* Effect.promise(() => LocalPlacement.hostCapacity(providers))
+        const why =
+          outcome?.kind === "none"
+            ? outcome.candidates.find((candidate) => candidate.providerID === params.provider)?.reason
+            : undefined
+        const free = hosts
+          .filter((host) => host.free > 0 && host.providerID !== params.provider)
+          .map((host) => `${host.providerID} (${host.loadedModel})`)
+        const known = Object.values(providers)
+          .filter((info) => LocalPlacement.baseURLOf(info))
+          .map((info) => info.id)
         return yield* Effect.fail(
           new Error(
-            `Requested provider "${params.provider}" is not available for a subagent right now ` +
-              `(unknown name, no free slot, or no eligible model). ` +
-              (known.length ? `Known local providers: ${known.join(", ")}. ` : "") +
-              `Retry later, pick another provider, or omit provider to auto-place.`,
+            `Requested provider "${params.provider}" cannot take a subagent: ` +
+              `${why ?? "unknown name or not reachable"}. ` +
+              (free.length ? `Free now: ${free.join(", ")}. ` : "No local host is free right now. ") +
+              (known.length ? `Known local providers: ${known.join(", ")}.` : ""),
           ),
         )
       }
@@ -506,6 +542,21 @@ export const TaskTool = Tool.define(
         })
         return { peer, reply }
       })
+      let releaseInherited: (() => void) | undefined
+      // A model the agent pins to another local host is still a placement: refuse
+      // a busy or broken host now rather than queue on it or retry against it.
+      if (next.model && provider && next.model.providerID !== inherited.providerID) {
+        const providers = yield* provider.list()
+        const claimed = yield* Effect.promise(() => LocalPlacement.claim({ parent: next.model!, providers }))
+        if (claimed.capacity === "no-slot" || claimed.lastStartFailed)
+          return yield* Effect.fail(
+            new Error(
+              `No capacity for subagent: "${next.model.providerID}" ` +
+                (claimed.lastStartFailed ? `failed to start ${next.model.modelID} last time.` : "is busy."),
+            ),
+          )
+        releaseInherited = claimed.release
+      }
       if (willInherit && placementRan) {
         // Promote the pool-overflow path to the normal route when a warm
         // member is idle, behind the existing `experimental.peer_delegation`
@@ -578,13 +629,17 @@ export const TaskTool = Tool.define(
            }
         // Capacity probe: if delegation was not taken (or not configured) and
         // the parent host is full, either try delegation as fallback or refuse.
-        const capacity = yield* provider
+        const claimed = yield* provider
           .list()
           .pipe(
             Effect.flatMap((providers) =>
-              Effect.promise(() => LocalPlacement.parentCapacity({ parent: inherited, providers })),
+              Effect.promise(() =>
+                LocalPlacement.claim({ parent: inherited, providers, held: runInBackground ? 1 : 0 }),
+              ),
             ),
           )
+        const capacity = claimed.capacity
+        releaseInherited = claimed.release
         // A probe failure returns "unknown". An unreachable probe is not
         // evidence of a full queue, so failing closed would turn any transient
         // probe blip — or a provider that simply does not answer /api/fit, like
@@ -610,7 +665,7 @@ export const TaskTool = Tool.define(
                 `No capacity for subagent: local provider "${inherited.providerID}" has no free slot, ` +
                   `no idle local host was available, and no idle peer agent could take the task. It serves ` +
                   `one session at a time, so running here would queue behind this session and never return. ` +
-                  `Retry when it frees up, or pass an explicit model on a different provider.`,
+                  `Retry when it frees up, or run it with background=false so it takes this session's slot.`,
               ),
             )
         }
@@ -642,6 +697,7 @@ export const TaskTool = Tool.define(
       // server's registry does not grow forever with finished subagents.
       const releaseSlot = Effect.sync(() => {
         placed?.release()
+        releaseInherited?.()
         Unattended.unmark(nextSession.id)
       })
 
@@ -673,7 +729,27 @@ export const TaskTool = Tool.define(
           agent: next.name,
           parts,
         })
-        return result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        // A turn that ended in a provider error, or did nothing at all, is not a
+        // result. Reported as one, the parent believes the work was done.
+        const where = `${model.providerID}/${model.modelID}`
+        if (result.info.role === "assistant" && result.info.error) {
+          const data = result.info.error.data as { message?: string } | undefined
+          return yield* Effect.fail(
+            new Error(`Subagent on ${where} failed: ${data?.message ?? result.info.error.name}`),
+          )
+        }
+        const text = result.parts.findLast((item) => item.type === "text")?.text ?? ""
+        if (!text.trim()) {
+          const messages = yield* sessions.messages({ sessionID: nextSession.id })
+          const acted = [...messages.flatMap((message) => message.parts), ...result.parts].some(
+            (part) => part.type === "tool",
+          )
+          if (!acted)
+            return yield* Effect.fail(
+              new Error(`Subagent on ${where} returned nothing: no text and no tool calls. No work was done.`),
+            )
+        }
+        return text
       })
 
       const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (

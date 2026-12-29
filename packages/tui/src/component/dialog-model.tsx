@@ -68,6 +68,15 @@ export function DialogModel(props: { providerID?: string }) {
   // its own task (2.4); this fetches and caches the data that task consumes.
   const [fitReports, setFitReports] = createSignal<Record<string, FitReport>>({})
 
+  // What each local host has resident and whether it is serving right now.
+  const [live, setLive] = createSignal<Record<string, { loaded?: string; busy: boolean }>>({})
+  function liveLabel(providerID: string, modelID: string) {
+    const host = live()[providerID]
+    if (!host) return ""
+    if (host.loaded === modelID) return host.busy ? "● loaded, busy" : "● loaded"
+    return host.busy ? "host busy" : ""
+  }
+
   onMount(() => {
     void sync.refreshProviders().catch(() => undefined)
     for (const item of sync.data.provider) {
@@ -80,6 +89,8 @@ export function DialogModel(props: { providerID?: string }) {
         .getHardware()
         .then((res) => {
           if (!res.data) return
+          const host = { loaded: res.data.loaded_model?.id, busy: res.data.inference?.busy ?? false }
+          setLive((prev) => ({ ...prev, [item.id]: host }))
           const mem = extractMem(res.data)
           if (!mem || mem.totalMb <= 0) return
           setVram((prev) => ({ ...prev, [item.id]: { mb: mem.totalMb, label: mem.label } }))
@@ -122,7 +133,9 @@ export function DialogModel(props: { providerID?: string }) {
             key: item,
             value: { providerID: provider.id, modelID: model.id },
             title: model.name ?? item.modelID,
-            description: provider.name + (fit ? ` · ${cannotFit ? "⚠ " : ""}${fit}` : ""),
+            description: [provider.name, liveLabel(provider.id, model.id), fit && `${cannotFit ? "⚠ " : ""}${fit}`]
+              .filter(Boolean)
+              .join(" · "),
             category,
             provenance: provider.name,
             disabled: provider.id === "opencode" && model.id.includes("-nano"),
@@ -174,6 +187,7 @@ export function DialogModel(props: { providerID?: string }) {
                 (favorites.some((item) => item.providerID === provider.id && item.modelID === model)
                   ? "(Favorite) "
                   : "") +
+                (liveLabel(provider.id, model) ? `${liveLabel(provider.id, model)} · ` : "") +
                 (fit ? `${cannotFit ? "⚠ " : ""}${fit}` : "") +
                 (isRecommended ? " (Recommended)" : ""),
               category: connected() ? providerLabel(provider.id, provider.name) : undefined,

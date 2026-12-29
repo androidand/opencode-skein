@@ -1,4 +1,5 @@
 import { raiseDefaultForPrompt } from "./local-silence"
+import { baseURLOf, isPrivateURL, residentModels } from "@/local/placement"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import os from "os"
 import fuzzysort from "fuzzysort"
@@ -2702,6 +2703,11 @@ export const layer = Layer.effect(
       const provider = s.providers[providerID]
       if (!provider) return undefined
 
+      // A title or summary must not load a second model onto a local host; it
+      // would queue behind, or evict, whatever that host is serving.
+      const base = baseURLOf(provider)
+      if (base && isPrivateURL(base)) return undefined
+
       const experimental = yield* plugin.trigger<"experimental.provider.small_model">(
         "experimental.provider.small_model",
         { provider: toPublicInfo(provider) },
@@ -2778,7 +2784,11 @@ export const layer = Layer.effect(
         const provider = s.providers[entry.providerID]
         if (!provider) continue
         if (!provider.models[entry.modelID]) continue
-        return { providerID: entry.providerID, modelID: entry.modelID }
+        // The remembered host is kept, but not at the cost of swapping what it
+        // has loaded: nobody named a model for this run.
+        const resident = yield* Effect.promise(() => residentModels(provider))
+        const loaded = resident.includes(entry.modelID) ? undefined : resident.find((id) => provider.models[id])
+        return { providerID: entry.providerID, modelID: loaded ? ModelV2.ID.make(loaded) : entry.modelID }
       }
 
       // An empty `provider: {}` is no allowlist, not an allowlist of nothing —

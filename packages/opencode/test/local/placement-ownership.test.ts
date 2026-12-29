@@ -94,7 +94,7 @@ describe("pick() fixture fleet ranking (task 2.3)", () => {
   //   4. owned host, bound session different model  (worst — forces swap)
   //   5. unknown (probe failed)           (below anything visible)
 
-  test("unowned resident beats unowned cold-load", async () => {
+  test("an empty host is never picked over a resident one", async () => {
     const resident = mockHost("resident", { loaded: "big" })
     const cold = mockHost("cold", {})
     const parent = mockHost("parent", {})
@@ -194,7 +194,7 @@ describe("pick() fixture fleet ranking (task 2.3)", () => {
     result.release()
   })
 
-  test("full fleet ranking: unowned-resident > unowned-cold > owned-same > owned-diff", async () => {
+  test("full fleet ranking: unowned > owned-same > owned-diff, and an empty host is left out", async () => {
     const unownedResident = mockHost("u-resident", { loaded: "big" })
     const unownedCold = mockHost("u-cold", {})
     const ownedSame = mockHost("o-same", { loaded: "big" })
@@ -218,15 +218,14 @@ describe("pick() fixture fleet ranking (task 2.3)", () => {
       .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
       .map((c) => c.providerID)
     expect(entries[0]).toBe("u-resident")
-    expect(entries[1]).toBe("u-cold")
-    expect(entries[2]).toBe("o-same")
-    expect(entries[3]).toBe("o-diff")
+    expect(entries[1]).toBe("o-same")
+    expect(entries[2]).toBe("o-diff")
     const uResident = result.candidates.find((c) => (c.providerID as string) === "u-resident")
     const uCold = result.candidates.find((c) => (c.providerID as string) === "u-cold")
     const oSame = result.candidates.find((c) => (c.providerID as string) === "o-same")
     const oDiff = result.candidates.find((c) => (c.providerID as string) === "o-diff")
     expect(uResident?.ownership).toBe("unowned")
-    expect(uCold?.ownership).toBe("unowned")
+    expect(uCold?.reason).toBe("no model loaded")
     expect(oSame?.ownership).toBe("owned-same-model")
     expect(oDiff?.ownership).toBe("owned-different-model")
   })

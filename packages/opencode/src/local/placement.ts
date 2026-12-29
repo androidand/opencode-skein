@@ -34,7 +34,7 @@ const SUBAGENT_BASE_CTX = 8_192
 // the same tick sees the slot taken and routes elsewhere. Released when the
 // subagent finishes; a TTL backstop prevents a leaked slot if a caller forgets
 // (by then the provider's own in_flight reflects the running request anyway).
-const RESERVATION_TTL_MS = 120_000
+const RESERVATION_TTL_MS = 30 * 60_000
 const reservations = new Map<string, number>()
 
 function reservedFor(id: string): number {
@@ -130,6 +130,55 @@ export type Probe = {
   fit: FitReport
   /** The host's own configured default model (`GET /api/config/info`), if any. */
   defaultModel?: string
+  /** Live `GET /health`; absent on hosts that do not serve it. */
+  health?: Health
+}
+
+export interface Health {
+  busy?: boolean
+  in_flight?: number
+  models?: Record<string, { state?: string; last_error?: unknown }>
+}
+
+async function fetchHealth(baseURL: string, signal: AbortSignal): Promise<Health | undefined> {
+  return fetch(`${normalizeBaseURL(baseURL)}/health`, { signal })
+    .then(async (res) => (res.ok ? ((await res.json()) as Health) : undefined))
+    .catch(() => undefined)
+}
+
+/** Models a host has resident right now. */
+export function loadedModels(input: { hardware: ResourceSnapshot; health?: Health }): string[] {
+  const ready = Object.entries(input.health?.models ?? {}).flatMap(([id, model]) =>
+    model.state === "ready" ? [id] : [],
+  )
+  const resident = input.hardware.loaded_model?.id
+  return [...new Set(resident ? [resident, ...ready] : ready)]
+}
+
+/** The model a local host already has resident, asked live. */
+export async function residentModels(info: Provider.Info, timeoutMs = 1_000): Promise<string[]> {
+  const baseURL = baseURLOf(info)
+  if (!baseURL || !isPrivateURL(baseURL)) return []
+  const health = await fetchHealth(baseURL, AbortSignal.timeout(timeoutMs))
+  return Object.entries(health?.models ?? {}).flatMap(([id, model]) => (model.state === "ready" ? [id] : []))
+}
+
+/** A model whose last start failed, and that has not come up since. */
+function failedToStart(health: Health | undefined, modelID: string): boolean {
+  const model = health?.models?.[modelID]
+  return !!model?.last_error && model.state !== "ready"
+}
+
+/**
+ * Serving slots free right now, from `/api/hardware` and `/health` together:
+ * whichever reports more work wins.
+ */
+export function availableSlots(input: { hardware: ResourceSnapshot; health?: Health }, reserved: number): number {
+  const inf = input.hardware.inference
+  const inFlight = Math.max(inf?.in_flight ?? 0, input.health?.in_flight ?? 0)
+  if (inf?.slots_total !== undefined && inf.slots_total > 0) return inf.slots_total - inFlight - reserved
+  if (input.health?.busy || inFlight > 0) return -reserved
+  return freeSlots(input.hardware, reserved)
 }
 
 async function probe(providerID: ProviderV2.ID, baseURL: string, signal: AbortSignal): Promise<Probe | null> {
@@ -137,7 +186,7 @@ async function probe(providerID: ProviderV2.ID, baseURL: string, signal: AbortSi
     client: createClient(createConfig({ baseUrl: normalizeBaseURL(baseURL) })),
     key: `placement:${providerID}`,
   })
-  const [hardware, fit, configInfo] = await Promise.all([
+  const [hardware, fit, configInfo, health] = await Promise.all([
     llama
       .getHardware({ signal })
       .then((res) => res.data ?? null)
@@ -152,13 +201,14 @@ async function probe(providerID: ProviderV2.ID, baseURL: string, signal: AbortSi
       .getConfigInfo({ signal })
       .then((res) => res.data?.default_model ?? undefined)
       .catch(() => undefined),
+    fetchHealth(baseURL, signal),
   ])
   // Both signals are required: hardware to judge busyness, fit to judge which
   // model can actually serve a subagent. A plain llama-swap host without the
   // llama-skein API yields nulls and is skipped — capacity we can't see is
   // capacity we don't schedule on.
   if (!hardware || !fit) return null
-  return { providerID, hardware, fit, defaultModel: configInfo }
+  return { providerID, hardware, fit, defaultModel: configInfo, health }
 }
 
 export function bestModel(input: {
@@ -166,11 +216,18 @@ export function bestModel(input: {
   info: Provider.Info
   parentModelID: string
   requiredCtx: number
+  /** The caller named this host, so loading its default onto an empty host is what they asked for. */
+  named?: boolean
 }): { modelID: ModelV2.ID; score: number; maxSafeCtx: number } | null {
-  const loadedID = input.probe.hardware.loaded_model?.id
+  // Never swap, and never load on our own initiative: what is resident is what
+  // runs. Loading a model evicts what someone else keeps warm, and a cold start
+  // that fails leaves the subagent retrying against a dead server.
+  const loaded = loadedModels(input.probe)
   const defaultID = input.probe.defaultModel
+  const allowed = loaded.length > 0 ? loaded : input.named && defaultID ? [defaultID] : []
   let best: { modelID: ModelV2.ID; score: number; maxSafeCtx: number } | null = null
   for (const fit of input.probe.fit.models) {
+    if (!allowed.includes(fit.model) || failedToStart(input.probe.health, fit.model)) continue
     const model = input.info.models[fit.model]
     if (!model) continue // not registered with opencode — can't be prompted
     if (!model.capabilities.toolcall) continue
@@ -185,19 +242,7 @@ export function bestModel(input: {
     if (rank === 0) continue
     const score =
       rank * 1_000 +
-      // Already resident: an absolute tier, not a bonus — same rule as skein.
-      // Swapping models on a host mid-session evicts what the user (or skein)
-      // deliberately keeps loaded and costs a multi-second reload both ways.
-      // An eligible resident model always beats anything that needs a load;
-      // eligibility (ctx, fit, toolcall) is still enforced by the filters
-      // above, so a too-small resident model never wins by residency alone.
-      (fit.model === loadedID ? 100_000 : 0) +
-      // Among models that would need a load, prefer the host's own configured
-      // default (GET /api/config/info) — the operator chose it for this host
-      // specifically, which beats guessing from fit/speed alone.
-      (fit.model === defaultID ? 20_000 : 0) +
-      // Failing that, prefer the parent's own model: proven behavior beats an
-      // arbitrary pick.
+      // Among hosts, one already serving the parent's model is the closest match.
       (fit.model === input.parentModelID ? 5_000 : 0) +
       Math.min(fit.est_tokens_per_sec ?? 0, 500) -
       // Host-bandwidth-paced placements rank below every GPU-resident
@@ -216,6 +261,8 @@ export interface HostCapacity {
   reserved: number
   free: number
   loadedModel?: string
+  /** Why a subagent cannot be auto-placed here; absent when it can. */
+  unavailable?: string
 }
 
 /** Live slot picture of every local host, for the roster. Hardware probe only — no fit report. */
@@ -238,12 +285,18 @@ export async function hostCapacity(
           client: createClient(createConfig({ baseUrl: normalizeBaseURL(baseURL) })),
           key: `capacity:${info.id}`,
         })
-        const hardware = await llama
-          .getHardware({ signal: aborter.signal })
-          .then((res) => res.data ?? null)
-          .catch(() => null)
-        if (!hardware) return { providerID: info.id, reachable: false, reserved, free: 0 }
+        const [hardware, health] = await Promise.all([
+          llama
+            .getHardware({ signal: aborter.signal })
+            .then((res) => res.data ?? null)
+            .catch(() => null),
+          fetchHealth(baseURL, aborter.signal),
+        ])
+        if (!hardware) return { providerID: info.id, reachable: false, reserved, free: 0, unavailable: "unreachable" }
         const slotsTotal = hardware.inference?.slots_total
+        const loaded = loadedModels({ hardware, health })[0]
+        const slots = Math.max(0, availableSlots({ hardware, health }, reserved))
+        const unavailable = !loaded ? "no model loaded" : slots === 0 ? "busy" : undefined
         return {
           providerID: info.id,
           reachable: true,
@@ -251,8 +304,9 @@ export async function hostCapacity(
           slotsTotal: slotsTotal && slotsTotal > 0 ? slotsTotal : undefined,
           inFlight: hardware.inference?.in_flight,
           reserved,
-          free: Math.max(0, freeSlots(hardware, reserved)),
-          loadedModel: hardware.loaded_model?.id,
+          free: unavailable ? 0 : slots,
+          loadedModel: loaded,
+          ...(unavailable ? { unavailable } : {}),
         }
       }),
     )
@@ -315,7 +369,7 @@ export type ParentCapacity = "free" | "no-slot" | "unknown"
 /** Pure decision half of parentCapacity, split out so it is unit-testable. */
 export function capacityFromProbe(result: Probe | undefined | null, reserved: number): ParentCapacity {
   if (!result) return "unknown"
-  return freeSlots(result.hardware, reserved) > 0 ? "free" : "no-slot"
+  return availableSlots(result, reserved) > 0 ? "free" : "no-slot"
 }
 
 export async function parentCapacity(input: {
@@ -323,16 +377,37 @@ export async function parentCapacity(input: {
   providers: Record<string, Provider.Info>
   timeoutMs?: number
 }): Promise<ParentCapacity> {
+  return (await claim(input)).capacity
+}
+
+/**
+ * Check a provider has room and take the slot in the same synchronous step, so
+ * two spawns cannot both see it free.
+ *
+ * `held` is what this caller will use itself: a parent that keeps generating
+ * while its subagent runs occupies a slot even between its own requests.
+ */
+export async function claim(input: {
+  parent: Placement
+  providers: Record<string, Provider.Info>
+  held?: number
+  timeoutMs?: number
+}): Promise<{ capacity: ParentCapacity; release?: () => void; lastStartFailed?: boolean }> {
   const parentInfo = input.providers[input.parent.providerID]
-  if (!parentInfo) return "unknown"
+  if (!parentInfo) return { capacity: "unknown" }
   const baseURL = baseURLOf(parentInfo)
   // A cloud parent has no slot model and no queue problem.
-  if (!baseURL) return "free"
+  if (!baseURL) return { capacity: "free" }
 
   const aborter = new AbortController()
   const timer = setTimeout(() => aborter.abort(), input.timeoutMs ?? 1_500)
   const result = await probe(parentInfo.id, baseURL, aborter.signal).finally(() => clearTimeout(timer))
-  return capacityFromProbe(result, reservedFor(parentInfo.id))
+  const capacity = capacityFromProbe(result, reservedFor(parentInfo.id) + (input.held ?? 0))
+  return {
+    capacity,
+    ...(capacity === "free" ? { release: reserve(parentInfo.id) } : {}),
+    ...(failedToStart(result?.health, input.parent.modelID) ? { lastStartFailed: true } : {}),
+  }
 }
 
 /**
@@ -432,6 +507,8 @@ export interface CandidateScore {
   providerID: string
   score?: number
   eligible: boolean
+  /** Why it was rejected. */
+  reason?: string
   modelID?: string
   maxSafeCtx?: number
   /** Why this candidate was ranked this way, for explainability. */
@@ -478,6 +555,11 @@ export async function pick(input: {
    * hosts whose bound session serves a different model (which forces a swap).
    */
   ownership?: readonly SessionOwnership[]
+  /**
+   * Hosts another session is working on, by provider id, with its name. Such a
+   * host reads idle between that session's turns but is not free.
+   */
+  held?: ReadonlyMap<string, string>
 }): Promise<PickOutcome> {
   try {
     const requiredCtx = input.requiredCtx ?? estimateRequiredCtx(input.promptText)
@@ -527,14 +609,19 @@ export async function pick(input: {
       // A host that never answered its probe lost on reach, not on merit —
       // record it with no score so the log shows the gap rather than a zero.
       if (!result) {
-        scored.push({ providerID, eligible: false })
+        scored.push({ providerID, eligible: false, reason: "unreachable" })
+        continue
+      }
+      const holder = input.held?.get(providerID)
+      if (holder !== undefined) {
+        scored.push({ providerID, eligible: false, reason: `busy: held by "${holder}"` })
         continue
       }
       // Slot-aware eligibility: skip a host with no free serving slot, counting
       // reservations held by concurrent picks so two parallel subagents never
       // both book the same single-slot (--parallel 1) provider.
-      if (freeSlots(result.hardware, reservedFor(result.providerID)) <= 0) {
-        scored.push({ providerID, eligible: false })
+      if (availableSlots(result, reservedFor(result.providerID)) <= 0) {
+        scored.push({ providerID, eligible: false, reason: "busy" })
         continue
       }
       const model = bestModel({
@@ -542,9 +629,14 @@ export async function pick(input: {
         info: candidates[i].info,
         parentModelID: input.parent.modelID,
         requiredCtx,
+        named: !!input.target,
       })
       if (!model) {
-        scored.push({ providerID, eligible: false })
+        scored.push({
+          providerID,
+          eligible: false,
+          reason: loadedModels(result).length === 0 ? "no model loaded" : "the loaded model cannot take this task",
+        })
         continue
       }
       const freeMb = result.fit.vram_free_mb ?? result.hardware.vram?.free_mb ?? 0
