@@ -185,6 +185,7 @@
     "packages/opencode/test/local/placement-policy.test.ts",
     "packages/opencode/test/local/placement.test.ts",
     "packages/opencode/test/local/skein-independence.test.ts",
+    "packages/opencode/test/local/sync-managed.test.ts",
     "packages/opencode/test/local/sync.test.ts",
     "packages/opencode/test/loop/auto-mode.test.ts",
     "packages/opencode/test/loop/branch-read.test.ts",

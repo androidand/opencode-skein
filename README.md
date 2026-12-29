@@ -58,6 +58,11 @@ Once installed, run `opencode` in a project directory, then `/connect` to find l
 on your LAN automatically, or add one manually. From there it behaves like upstream opencode —
 see [Agents](#agents) and the [upstream docs](https://opencode.ai/docs) below for day-to-day use.
 
+At startup opencode-skein also adds the llama-skein hosts it discovers to your global config. If
+another tool generates that config, create an empty file named `local-providers.managed` in the
+global config directory (`~/.config/opencode/`): discovery then never writes, and only logs hosts
+that the config does not list.
+
 <p align="center">
   <a href="README.md">English</a> |
   <a href="README.zh.md">简体中文</a> |
