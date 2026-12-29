@@ -1,7 +1,10 @@
+import { existsSync } from "fs"
 import os from "os"
+import path from "path"
 import { Config } from "@/config/config"
 import { Effect, Layer } from "effect"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { Global } from "@opencode-ai/core/global"
 import { withGlobalConfigLock } from "./config-lock"
 import { getIgnored } from "./ignored"
 import { scanLlamaSwap } from "./mdns"
@@ -171,6 +174,12 @@ export function reconcileProviders(input: {
   return { providers, changes }
 }
 
+/**
+ * A file with this name in the global config directory says that something else
+ * generates the local providers. Discovery then only reports what it finds.
+ */
+export const MANAGED_MARKER = "local-providers.managed"
+
 // syncLocalProviders scans for local llama-swap providers via mDNS + LAN probe
 // and upserts them into the global opencode config.
 //
@@ -189,7 +198,6 @@ const syncLocalProviders = Effect.gen(function* () {
     yield* Effect.logInfo("local provider sync disabled via OPENCODE_DISABLE_LOCAL_SYNC")
     return
   }
-  const configSvc = yield* Config.Service
   const discovered = yield* Effect.promise(() => scanLlamaSwap(1000, false))
   const ignored = yield* Effect.promise(() => getIgnored())
   const online = discovered.filter((svc) => svc.online && !ignored.has(normalizeBaseURL(svc.baseURL)))
@@ -199,6 +207,15 @@ const syncLocalProviders = Effect.gen(function* () {
     return
   }
 
+  yield* applyDiscovery(online, Global.Path.config)
+})
+
+/** Reconcile the global config with a scan result, unless the config directory is marked as managed. */
+export const applyDiscovery = Effect.fn("LocalProviderSync.applyDiscovery")(function* (
+  online: readonly DiscoveredService[],
+  configDir: string,
+) {
+  const configSvc = yield* Config.Service
   yield* Effect.logInfo("found local providers", { count: online.length, names: online.map((s) => s.name) })
 
   // The read-modify-write below runs under the global config lock — the scan
@@ -213,6 +230,17 @@ const syncLocalProviders = Effect.gen(function* () {
         selfIPs: ownIPs(),
         selfSlug: providerIDFromName(canonicalName(os.hostname())),
       })
+
+      if (existsSync(path.join(configDir, MANAGED_MARKER))) {
+        for (const change of changes) {
+          if (change.type !== "added") continue
+          yield* Effect.logWarning("local provider is not in the managed config", {
+            slug: change.slug,
+            baseURL: change.baseURL,
+          })
+        }
+        return
+      }
 
       for (const change of changes) {
         switch (change.type) {
