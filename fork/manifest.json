@@ -281,6 +281,8 @@
     "packages/tui/src/local/skein-workers.ts",
     "packages/tui/src/component/dialog-skein-worker.tsx",
     "packages/tui/test/skein-workers.test.ts",
+    "packages/tui/src/prompt/slash-commands.ts",
+    "packages/tui/test/slash-commands.test.ts",
     "packages/tui/test/ui/dialog-model-fit.test.ts",
     "packages/tui/test/ui/dialog-select-fit.test.ts",
     "packages/tui/test/ui/dialog-model-footer.test.ts",
@@ -337,6 +339,11 @@
     ]
   },
   "patched": [
+    {
+      "file": "packages/tui/src/component/prompt/autocomplete.tsx",
+      "marker": "serverSlashCommands(",
+      "note": "skills are offered in the slash autocomplete once a query is typed"
+    },
     {
       "file": "packages/opencode/src/session/retry.ts",
       "marker": "timed out waiting for a busy model",
