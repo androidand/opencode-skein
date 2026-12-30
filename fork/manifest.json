@@ -948,6 +948,21 @@
       "file": "packages/opencode/test/session/processor-effect.test.ts",
       "marker": "const itRunaway = testEffect(",
       "note": "Fork edit to an upstream test: runaway-stream recovery cases for the session processor (session/runaway-detect.ts, session/repeat-detect.ts)."
+    },
+    {
+      "file": "packages/tui/src/util/presentation.ts",
+      "marker": "opencode attach ${input.attachURL}",
+      "note": "Fork edit: the exit epilogue resumes an attached session with `opencode attach <url> -s <id>` (the server outlives the TUI) instead of a bare `opencode -s`, which would start a standalone instance. See openspec/changes/attach-epilogue."
+    },
+    {
+      "file": "packages/tui/src/context/sdk.tsx",
+      "marker": "attached: props.attached ?? false",
+      "note": "Fork edit: the SDK context carries whether the user attached to an already-running server, so the session epilogue can resume by attaching. See openspec/changes/attach-epilogue."
+    },
+    {
+      "file": "packages/tui/test/util/presentation.test.ts",
+      "marker": "attached session epilogue resumes by attaching",
+      "note": "Fork edit to an upstream test: pins the attached-session epilogue (presentation.ts) so the resume-by-attaching behaviour cannot regress silently."
     }
   ],
   "divergence": {
@@ -1029,7 +1044,7 @@
       },
       {
         "file": "packages/opencode/src/cli/cmd/attach.ts",
-        "hash": "7c2b4309ee8f79655ba27d134eee07e673f53a25cc833111c17979cf0733c323"
+        "hash": "a89e8aca8801e7f3bb8105ffe72f7ce942c56e9b170ae2d630530816a2ed03ec"
       },
       {
         "file": "packages/opencode/src/project/bootstrap.ts",
