@@ -17,6 +17,8 @@ import { useProject } from "../context/project"
 import { createClient, createConfig } from "../local/llama-skein/gen/client"
 import { LlamaSkeinClient } from "../local/llama-skein/gen/sdk.gen"
 import type { FitReport } from "../local/llama-skein/gen/types.gen"
+import { readWorkers, workersOnHost, type SkeinWorker } from "../local/skein-workers"
+import { DialogSkeinWorker } from "./dialog-skein-worker"
 import { extractMem, fitIsNo, fitLabel, fmtGB, normalizeBaseURL, recommendedModelID } from "../local/model-fit"
 
 /**
@@ -70,8 +72,16 @@ export function DialogModel(props: { providerID?: string }) {
 
   // What each local host has resident and whether it is serving right now.
   const [live, setLive] = createSignal<Record<string, { loaded?: string; busy: boolean }>>({})
+  const [workers, setWorkers] = createSignal<SkeinWorker[]>([])
+  function hostWorkers(providerID: string) {
+    const provider = sync.data.provider.find((item) => item.id === providerID)
+    return workersOnHost(workers(), provider?.options?.["baseURL"] as string | undefined)
+  }
+
   function liveLabel(providerID: string, modelID: string) {
+    const worker = hostWorkers(providerID).length > 0
     const host = live()[providerID]
+    if (worker) return host?.loaded === modelID ? "● skein worker" : "skein worker"
     if (!host) return ""
     if (host.loaded === modelID) return host.busy ? "● loaded, busy" : "● loaded"
     return host.busy ? "host busy" : ""
@@ -79,6 +89,7 @@ export function DialogModel(props: { providerID?: string }) {
 
   onMount(() => {
     void sync.refreshProviders().catch(() => undefined)
+    void readWorkers().then(setWorkers)
     for (const item of sync.data.provider) {
       const baseURL = item.options?.["baseURL"] as string | undefined
       if (!baseURL) continue
@@ -272,6 +283,12 @@ export function DialogModel(props: { providerID?: string }) {
   })
 
   function onSelect(providerID: string, modelID: string) {
+    const running = hostWorkers(providerID)
+    if (running.length === 0) return useModel(providerID, modelID)
+    dialog.replace(() => <DialogSkeinWorker workers={running} onUseModel={() => useModel(providerID, modelID)} />)
+  }
+
+  function useModel(providerID: string, modelID: string) {
     local.model.set({ providerID, modelID }, { recent: true })
     const list = local.model.variant.list()
     const cur = local.model.variant.selected()
