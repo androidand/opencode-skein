@@ -1,24 +1,22 @@
-// Which skein workers are running on a model host, read from skein's registry on
-// this machine. `skein attach` owns the server password and session lookup.
-import { spawn } from "node:child_process"
-import { readFile } from "node:fs/promises"
-import os from "node:os"
-import path from "node:path"
+// Which skein workers are running on a model host, as `skein agents --json` lists
+// them. `skein attach` owns the server password and session lookup.
+import { execFile, spawn } from "node:child_process"
+import { promisify } from "node:util"
 
-export type SkeinWorker = { id: string; pid: number; repo: string; slug: string; host: string; model: string }
-
-export function registryPath(env: Record<string, string | undefined> = process.env, home = os.homedir()) {
-  return path.join(env.XDG_STATE_HOME || path.join(home, ".local", "state"), "skein", "workers", "registry.json")
+export type SkeinWorker = {
+  id: string
+  repo: string
+  slug: string
+  host: string
+  model: string
+  attachable: boolean
 }
 
 export function parseWorkers(text: string): SkeinWorker[] {
   try {
     const parsed: unknown = JSON.parse(text)
     if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (item): item is SkeinWorker =>
-        typeof item?.id === "string" && typeof item.pid === "number" && typeof item.host === "string",
-    )
+    return parsed.filter((item): item is SkeinWorker => typeof item?.id === "string" && typeof item.host === "string")
   } catch {
     return []
   }
@@ -28,27 +26,23 @@ function origin(url: string) {
   return URL.canParse(url) ? new URL(url).host : undefined
 }
 
-function processAlive(pid: number) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch {
-    return false
-  }
-}
-
-export function workersOnHost(workers: SkeinWorker[], baseURL: string | undefined, alive = processAlive) {
+export function workersOnHost(workers: SkeinWorker[], baseURL: string | undefined) {
   const host = baseURL ? origin(baseURL) : undefined
   if (!host) return []
-  return workers.filter((worker) => origin(worker.host) === host && alive(worker.pid))
+  return workers.filter((worker) => origin(worker.host) === host)
 }
 
 export function workerName(worker: SkeinWorker) {
   return `${worker.repo}/${worker.slug}`
 }
 
-export async function readWorkers() {
-  return parseWorkers(await readFile(registryPath(), "utf8").catch(() => ""))
+async function runSkein(args: string[]) {
+  const { stdout } = await promisify(execFile)("skein", args, { timeout: 10_000 })
+  return stdout
+}
+
+export async function readWorkers(run: (args: string[]) => Promise<string> = runSkein) {
+  return parseWorkers(await run(["agents", "--json"]).catch(() => ""))
 }
 
 /** Hands the terminal to `skein attach` until the user leaves the worker's session. */
