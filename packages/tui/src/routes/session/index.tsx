@@ -179,6 +179,7 @@ function use() {
 
 export function Session() {
   const setEpilogue = useEpilogue()
+  const sdk = useSDK()
   const clipboard = useClipboard()
   const writeExport = async (file: string, content: string) => {
     await mkdir(path.dirname(file), { recursive: true })
@@ -203,7 +204,13 @@ export function Session() {
 
   createEffect(() => {
     const title = Locale.truncate(session()?.title ?? "", 50)
-    setEpilogue(sessionEpilogue({ title, sessionID: session()?.id }))
+    setEpilogue(
+      sessionEpilogue({
+        title,
+        sessionID: session()?.id,
+        attachURL: sdk.attached ? sdk.url : undefined,
+      }),
+    )
   })
   onCleanup(() => setEpilogue())
   const children = createMemo(() => {
@@ -291,7 +298,6 @@ export function Session() {
   // as a one-line placeholder until clicked; 0 never collapses.
   const transcriptWindow = createMemo(() => tuiConfig.transcript_window ?? TuiConfig.TranscriptWindowDefault)
   const toast = useToast()
-  const sdk = useSDK()
   const editor = useEditorContext()
 
   createEffect(() => {

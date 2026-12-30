@@ -141,6 +141,8 @@ const appBindingCommands = [
 
 export type TuiInput = {
   url: string
+  // True for `opencode attach`: url names a server this process does not own.
+  attached?: boolean
   args: Args
   config: TuiConfig.Resolved
   onSnapshot?: () => Promise<string[]>
@@ -297,6 +299,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                       <PluginRuntimeProvider value={pluginRuntime}>
                                         <SDKProvider
                                           url={input.url}
+                                          attached={input.attached}
                                           directory={input.directory}
                                           fetch={input.fetch}
                                           headers={input.headers}
