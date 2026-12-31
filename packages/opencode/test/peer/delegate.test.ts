@@ -50,7 +50,7 @@ describe("task envelope round trip", () => {
     expect(envelope).toContain("task=ses_task1")
     expect(envelope).toContain("deadline=")
     expect(envelope).toContain('"opencode:A2A feature"')
-    expect(envelope).toContain("[peer reply task=ses_task1]")
+    expect(envelope).toContain("[peer reply id=reply-ses_task1 task=ses_task1]")
     expect(envelope).toContain("Look at src/x.ts")
   })
   test("a reply header carries the task id", () => {

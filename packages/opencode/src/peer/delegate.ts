@@ -64,7 +64,8 @@ export function buildTaskEnvelope(input: TaskEnvelopeInput): string {
     `Delegated by another agent session because it has no free local capacity. Work in ${input.cwd}.`,
     `Description: ${input.description}.`,
     `When done, reply with ${input.replyTool} to "${input.replyTo}" using a structured peer envelope whose header starts with:`,
-    `[peer reply task=${input.taskID}]`,
+    // The parser drops any header without an id, so the peer is given one.
+    `[peer reply id=reply-${input.taskID} task=${input.taskID}]`,
     `then your result. Reply within ${envelope.deadlineMinutes} min or the task is reassigned. Normal tool permissions apply.`,
     "",
     input.prompt,

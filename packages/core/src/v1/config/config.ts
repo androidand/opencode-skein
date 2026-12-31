@@ -211,7 +211,7 @@ export const Info = Schema.Struct({
       }),
       peer_delegation: Schema.optional(Schema.Boolean).annotate({
         description:
-          "When no local host has a free slot for a subagent, hand the task to an idle peer agent (Claude Code or opencode) over A2A instead of failing (default: true)",
+          "When no local host has a free slot for a subagent, hand the task to an idle peer agent (Claude Code or opencode) over A2A instead of failing. The peer runs it in its own session, whatever that session was doing (default: false)",
       }),
       unattended_permissions: Schema.optional(Schema.Literals(["scoped", "full", "off"])).annotate({
         description:
