@@ -62,19 +62,34 @@ afterEach(async () => {
 
 let previousConfigDir: string | undefined
 
+let slotFree = false
+let probeFails = false
+
 beforeEach(async () => {
+  slotFree = false
+  probeFails = false
   // A real local endpoint that reports its only slot is taken, so the parent's
   // host reads as `no-slot` and the task must delegate rather than place.
   server = createServer((req, res) => {
+    if (probeFails) {
+      res.writeHead(500)
+      res.end()
+      return
+    }
     if (req.url === "/api/hardware") {
       res.writeHead(200, { "content-type": "application/json" })
       res.end(
         JSON.stringify({
-          gpus: [{ utilization_pct: 99 }],
-          inference: { busy: true, in_flight: 1, slots_total: 1 },
+          gpus: [{ utilization_pct: slotFree ? 0 : 99 }],
+          inference: { busy: !slotFree, in_flight: slotFree ? 0 : 1, slots_total: 1 },
           loaded_model: { id: "local-model" },
         }),
       )
+      return
+    }
+    if (req.url === "/api/fit") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ models: [] }))
       return
     }
     res.writeHead(404)
@@ -147,6 +162,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
       Permission.node,
       Truncate.node,
       ToolRegistry.node,
+      Provider.node,
       Database.node,
       RuntimeFlags.node,
       Ripgrep.node,
@@ -154,6 +170,7 @@ const layer = (flags: Partial<RuntimeFlags.Info> = {}) =>
     [
       [RuntimeFlags.node, RuntimeFlags.layer(flags)],
       [Permission.node, permissionLayer],
+      [Provider.node, providerLayer],
     ],
   )
 
@@ -240,8 +257,8 @@ function makeOps(): TaskPromptOps {
           .filter((p) => p.type === "text")
           .map((p) => (p as { text: string }).text)
           .join("\n")
-        const m = text.match(/\[peer-task\s+([A-Za-z0-9_-]+)\]/)
-        if (m) settleTaskReply(`[peer-task-result ${m[1]}]\n${REPLY_TEXT}`)
+        const header = text.match(/\n(\[peer reply [^\]]*\])\n/)?.[1]
+        if (header) settleTaskReply(`${header}\n\n${REPLY_TEXT}`)
         const id = MessageID.ascending()
         return {
           info: {
@@ -259,7 +276,7 @@ function makeOps(): TaskPromptOps {
             time: { created: Date.now() },
             finish: "stop",
           },
-          parts: [{ id: PartID.ascending(), messageID: id, sessionID: input.sessionID, type: "text" as const, text: REPLY_TEXT }],
+          parts: [{ id: PartID.ascending(), messageID: id, sessionID: input.sessionID, type: "text" as const, text: "local answer" }],
         } as unknown as SessionV1.WithParts
       }),
   }
@@ -288,6 +305,24 @@ const runTask = (
     )
   })
 
+const optedIn = { config: { experimental: { peer_delegation: true } } }
+
+// Counts the prompts that reach a session other than the subagent's own.
+function watchPeer(peerID: SessionID) {
+  const ops = makeOps()
+  const seen: SessionID[] = []
+  return {
+    seen,
+    ops: {
+      ...ops,
+      prompt: (input) => {
+        if (input.sessionID === peerID) seen.push(input.sessionID)
+        return ops.prompt(input)
+      },
+    } satisfies TaskPromptOps,
+  }
+}
+
 describe("tool.task peer delegation (2.5)", () => {
   it.instance(
     "full host delegates an opencode cloud peer; the peer's reply becomes the task result",
@@ -303,6 +338,56 @@ describe("tool.task peer delegation (2.5)", () => {
       const text = ((result as { output: string }).output ?? "")
       expect(text).toContain(REPLY_TEXT)
     }),
+    optedIn,
+    20_000,
+  )
+
+  it.instance(
+    "without opting in, a full host refuses the task and no peer is prompted",
+    Effect.gen(function* () {
+      const { chat, assistant } = yield* seed("parent", localModel)
+      const peer = yield* seedPeer("cloud peer", cloudModel)
+      const watched = watchPeer(peer.id)
+
+      const output = yield* runTask(chat, assistant, watched.ops).pipe(
+        Effect.map((result) => (result as { output: string }).output),
+        Effect.catchCause((cause) => Effect.succeed(String(cause))),
+      )
+
+      expect(watched.seen).toEqual([])
+      expect(output).toContain("No capacity for subagent")
+    }),
+    20_000,
+  )
+
+  it.instance(
+    "a host with a free slot keeps the task even when an idle peer exists",
+    Effect.gen(function* () {
+      slotFree = true
+      const { chat, assistant } = yield* seed("parent", localModel)
+      const peer = yield* seedPeer("cloud peer", cloudModel)
+      const watched = watchPeer(peer.id)
+
+      yield* runTask(chat, assistant, watched.ops)
+
+      expect(watched.seen).toEqual([])
+    }),
+    optedIn,
+    20_000,
+  )
+
+  it.instance(
+    "opted in, a host whose probe fails hands the task to an idle peer",
+    Effect.gen(function* () {
+      probeFails = true
+      const { chat, assistant } = yield* seed("parent", localModel)
+      yield* seedPeer("cloud peer", cloudModel)
+
+      const result = yield* runTask(chat, assistant, makeOps())
+
+      expect((result as { output: string }).output).toContain(REPLY_TEXT)
+    }),
+    optedIn,
     20_000,
   )
 })
