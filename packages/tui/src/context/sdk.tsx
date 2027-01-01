@@ -12,6 +12,9 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
   name: "SDK",
   init: (props: {
     url: string
+    // True when the user attached to an already-running server (as opposed
+    // to this process embedding its own): that server outlives the TUI.
+    attached?: boolean
     directory?: string
     fetch?: typeof fetch
     headers?: RequestInit["headers"]
@@ -146,6 +149,7 @@ export const { use: useSDK, provider: SDKProvider } = createSimpleContext({
       event: emitter,
       fetch: props.fetch ?? fetch,
       url: props.url,
+      attached: props.attached ?? false,
     }
   },
 })

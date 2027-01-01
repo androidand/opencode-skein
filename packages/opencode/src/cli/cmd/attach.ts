@@ -125,6 +125,7 @@ export const AttachCommand = cmd({
     await Effect.runPromise(
       run({
         url: args.url,
+        attached: true,
         config,
         pluginHost: createLegacyTuiPluginHost(),
         args: {

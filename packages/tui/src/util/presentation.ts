@@ -26,13 +26,17 @@ function wordmark(pad = "") {
   })
 }
 
-export function sessionEpilogue(input: { title: string; sessionID?: string }) {
+export function sessionEpilogue(input: { title: string; sessionID?: string; attachURL?: string }) {
   const weak = (text: string) => `${dim}${text.padEnd(10, " ")}${reset}`
+  // An attached session's server outlives this TUI, so resuming means
+  // attaching to it again; a standalone session's embedded server is gone,
+  // and resuming is a fresh `opencode -s`.
+  const resume = input.attachURL ? `opencode attach ${input.attachURL} -s ${input.sessionID}` : `opencode -s ${input.sessionID}`
   return [
     ...wordmark("  "),
     "",
     `  ${weak("Session")}${bold}${input.title}${reset}`,
-    `  ${weak("Continue")}${bold}opencode -s ${input.sessionID}${reset}`,
+    `  ${weak("Continue")}${bold}${resume}${reset}`,
     "",
   ].join("\n")
 }
